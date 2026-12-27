@@ -6,7 +6,7 @@
 <title>Hedge Music — Admin</title>
 <script>try{document.documentElement.dataset.theme='dark';}catch(e){}</script>
 <style>html{background:#0c0c0f}</style>
-<link rel="stylesheet" href="music.css?v=44">
+<link rel="stylesheet" href="music.css?v=45">
 <style>
 .admin-wrap{max-width:1100px;margin:16px auto;padding:0 16px 40px}
 .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:14px 0}
@@ -17,7 +17,25 @@
 .table th{font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--text-tertiary);text-align:left;padding:8px 10px;border-bottom:1px solid var(--border)}
 .table td{padding:8px 10px;border-bottom:1px solid var(--border);white-space:nowrap;max-width:280px;overflow:hidden;text-overflow:ellipsis}
 .badge-err{background:var(--danger-bg);border:1px solid var(--danger-border);color:#e8a0a0;padding:2px 6px;border-radius:4px;font-size:11px}
-@media(max-width:860px){.kpis{grid-template-columns:repeat(2,1fr)} .table{font-size:12px}}
+/* minmax(0,…): wide tables scroll inside their card instead of stretching the page (on a phone that pushed messages off screen) */
+.cols{display:grid;grid-template-columns:minmax(0,1fr);gap:12px}
+@media(min-width:861px){.cols-2{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.sub code{white-space:normal;overflow-wrap:anywhere}
+.btn-no{color:#e8a0a0;border-color:#3a2a2a;background:#1f1414}
+#users-table th,#users-table td{padding-left:7px;padding-right:7px} #users-table td:last-child{max-width:none}
+#pending-table .btn{padding:4px 12px} #pending-table .btn+.btn{margin-left:8px}
+.toast-undo{margin-left:12px;min-height:30px;padding:0 12px;pointer-events:auto}
+#toast{pointer-events:none;width:max-content;bottom:calc(16px + env(safe-area-inset-bottom))} #toast.at-top{bottom:auto;top:calc(64px + env(safe-area-inset-top))}
+@media(max-width:860px){
+  .kpis{grid-template-columns:repeat(2,1fr)} .table{font-size:12px}
+  /* phone: date under the email, so Approve and Reject fit without scrolling sideways */
+  #pending-table,#pending-table tbody{display:block} #pending-table thead{display:none}
+  #pending-table tr{display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:10px;align-items:center;padding:9px 0;border-bottom:1px solid var(--border)}
+  #pending-table td{border:0;padding:0;max-width:none;white-space:normal;overflow-wrap:anywhere;font-size:13px}
+  #pending-table td:nth-child(2){grid-row:2;color:var(--text-tertiary);font-size:11.5px}
+  #pending-table td:nth-child(3){grid-area:1/2/3/3;overflow:visible}
+  #pending-table .btn{min-height:42px}
+}
 </style>
 </head>
 <body>
@@ -42,6 +60,13 @@
     <div class="kpis" id="kpis"></div>
     <div id="worker-banner" class="card" style="display:none;padding:12px 14px;margin-bottom:12px;border-color:var(--danger-border);background:var(--danger-bg);font-size:13px"></div>
     <div class="card" style="padding:14px;overflow:auto;margin-bottom:12px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">
+        <h3 style="font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--text-secondary)">Pending approvals</h3>
+        <button id="refresh-pending" class="btn btn-ghost" style="padding:6px 10px">↺</button>
+      </div>
+      <table class="table" id="pending-table"><thead><tr><th>Email</th><th>Created</th><th></th></tr></thead><tbody id="pending-body"><tr><td colspan="3" style="color:var(--text-tertiary)">loading…</td></tr></tbody></table>
+    </div>
+    <div class="card" style="padding:14px;overflow:auto;margin-bottom:12px">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap">
         <h3 style="font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--text-secondary)">Users</h3>
         <div style="display:flex;gap:8px;align-items:center">
@@ -49,18 +74,11 @@
           <button id="refresh-users" class="btn btn-ghost" style="padding:6px 10px">↺</button>
         </div>
       </div>
-      <table class="table"><thead><tr><th>Email</th><th>Status</th><th>Tracks</th><th>Plays</th><th>Storage</th><th>Queue</th><th>Joined</th><th></th></tr></thead><tbody id="users-body"><tr><td colspan="8" style="color:var(--text-tertiary)">loading…</td></tr></tbody></table>
+      <table class="table" id="users-table"><thead><tr><th>Email</th><th>Status</th><th>Tracks</th><th>Plays</th><th>Storage</th><th>Queue</th><th>Joined</th><th></th></tr></thead><tbody id="users-body"><tr><td colspan="8" style="color:var(--text-tertiary)">loading…</td></tr></tbody></table>
       <div id="pg-users" style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:10px;min-height:30px"></div>
       <div id="user-detail" style="display:none;margin-top:12px;border-top:1px solid var(--border);padding-top:12px"></div>
     </div>
-    <div class="card" style="padding:14px;overflow:auto;margin-bottom:12px">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">
-        <h3 style="font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--text-secondary)">Pending approvals</h3>
-        <button id="refresh-pending" class="btn btn-ghost" style="padding:6px 10px">↺</button>
-      </div>
-      <table class="table"><thead><tr><th>Email</th><th>Created</th><th></th></tr></thead><tbody id="pending-body"><tr><td colspan="3" style="color:var(--text-tertiary)">loading…</td></tr></tbody></table>
-    </div>
-    <div style="display:grid;grid-template-columns:1fr;gap:12px">
+    <div class="cols">
       <div class="card" style="padding:14px;overflow:auto">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap">
           <h3 style="font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--text-secondary)">Top tracks (plays/views)</h3>
@@ -80,7 +98,7 @@
         <table class="table"><thead><tr><th>Name</th><th>Owner</th><th>Songs</th><th>Created</th><th></th></tr></thead><tbody id="playlists-body"><tr><td colspan="5" style="color:var(--text-tertiary)">loading…</td></tr></tbody></table>
         <div id="pg-playlists" style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:10px;min-height:30px"></div>
       </div>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px" id="two-col">
+      <div class="cols cols-2" id="two-col">
         <div class="card" style="padding:14px;overflow:auto" id="ev-card">
           <h3 style="font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--text-secondary);margin-bottom:8px">Recent events</h3>
           <div style="display:flex;gap:8px;margin-bottom:8px;flex-wrap:wrap">
@@ -105,7 +123,7 @@
           <div id="pg-queue" style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:10px;min-height:30px"></div>
         </div>
       </div>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+      <div class="cols cols-2">
         <div class="card" style="padding:14px;overflow:auto">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">
             <h3 style="font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--text-secondary)">Storage</h3>
@@ -126,7 +144,7 @@
       </div>
       <div class="card" style="padding:14px">
         <h3 style="font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--text-secondary);margin-bottom:8px">Setup</h3>
-        <p class="sub" style="margin:0">Seed admin: in Supabase SQL Editor run<br><code>insert into public.admin_users(user_id) select id from auth.users where email='you@example.com' on conflict do nothing;</code><br>Then run <code>supabase-setup.sql</code> once, then <code>supabase-admin-users.sql</code> for Users / retry / heartbeat / trash-restore / orphan-report features (cards show what to run when RPCs are missing). Uses <code>public.is_admin()</code> + additive policies — no effect on <code>music.html</code> behavior.</p>
+        <p class="sub" style="margin:0">Seed admin: in Supabase SQL Editor run<br><code>insert into public.admin_users(user_id) select id from auth.users where email='you@example.com' on conflict do nothing;</code><br>Then run <code>supabase-setup.sql</code> once, then <code>supabase-admin-users.sql</code> for Users / approve / reject / retry / heartbeat / trash-restore / orphan-report features (cards show what to run when RPCs are missing). Uses <code>public.is_admin()</code> + additive policies — no effect on <code>music.html</code> behavior.</p>
       </div>
     </div>
   </div>
@@ -162,7 +180,18 @@ const SUPABASE_ANON_KEY='eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYm
 const sb=supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;');
-function toast(m, kind){ const t=$('toast'); if(!t) return; t.textContent=m; t.classList.toggle('toast--err', kind==='error'); t.classList.add('show'); t.style.display='block'; clearTimeout(toast._t); toast._t=setTimeout(()=>{t.classList.remove('show','toast--err'); t.style.display='none';},2500); }
+let tapY=0; document.addEventListener('pointerdown', e=>{ tapY=e.clientY; }, true);
+function toast(m, kind, undo){
+  const t=$('toast'); if(!t) return;
+  const hide=()=>t.classList.remove('show','toast--err');
+  t.classList.toggle('at-top', tapY>innerHeight/2); // never under the finger: the next tap would hit Undo
+  t.textContent=m; t.classList.toggle('toast--err', kind==='error'); t.classList.add('show');
+  if(undo){
+    const b=document.createElement('button'); b.className='btn btn-ghost toast-undo'; b.textContent='Undo';
+    b.addEventListener('click', ()=>{ hide(); undo(); }); t.append(b);
+  }
+  clearTimeout(toast._t); toast._t=setTimeout(hide, undo || kind==='error' ? 6000 : 2500);
+}
 toast.error = m => toast(m, 'error');
 let currentUser=null;
 function getInitial(e){ return (e||'?').trim().charAt(0).toUpperCase(); }
@@ -208,7 +237,7 @@ async function checkAdmin(){
     return false;
   }
   // use security-definer is_admin() via rpc (bypasses RLS recursion), fallback to own-row select
-  let isAdmin=false;
+  const who=currentUser.id; let isAdmin=false;
   try{
     const { data: rpcData, error: rpcErr } = await sb.rpc('is_admin');
     if(!rpcErr) isAdmin = !!rpcData;
@@ -221,18 +250,19 @@ async function checkAdmin(){
     const { data } = await sb.from('admin_users').select('user_id').eq('user_id', currentUser.id).maybeSingle();
     isAdmin = !!data;
   }
+  if(currentUser?.id!==who) return false; // logged out or switched meanwhile
   if(!isAdmin){
     status.textContent='not admin';
     status.style.color='var(--danger)';
     msg.innerHTML=`Logged in as <b>${esc(currentUser.email)}</b> but not in <code>admin_users</code>. Run in Supabase SQL Editor:<br><code>insert into public.admin_users(user_id) select id from auth.users where email='${esc(currentUser.email)}' on conflict do nothing;</code>`;
     acts.innerHTML=`<button id="gate-recheck" class="btn btn-ghost">Recheck</button>`;
-    $('gate-recheck')?.addEventListener('click', checkAdmin);
+    $('gate-recheck')?.addEventListener('click', start);
     dash.style.display='none';
     return false;
   }
   status.textContent='admin ✓';
   status.style.color='var(--accent)';
-  msg.textContent='Access granted — loading stats…';
+  msg.textContent='Access granted';
   acts.innerHTML='';
   dash.style.display='block';
   return true;
@@ -259,13 +289,89 @@ document.addEventListener('click', e=>{
 });
 let eventRows=[], evError='', evRich=false, evTitleMap={}, evUser='', evType='all';
 
+// --- Changes show at once, the server follows ---
+// Per list: changes made on this page so far, and how many the server has not confirmed yet.
+const edits={}, sending={}, lane={}, turn={};
+const pause=ms=>new Promise(r=>setTimeout(r,ms));
+const must=async q=>{ const { data, error }=await q; if(error) throw error; return data; };
+const deleted=rows=>{ if(!rows?.length) throw new Error('the server deleted nothing (already gone, or supabase-admin-users.sql was not run)'); return rows; };
+const why=(e, hint='')=>{
+  const m=String(e?.message||e);
+  if(/failed to fetch|networkerror|load failed/i.test(m)) return 'no connection';
+  return /could not find the function/i.test(m) ? 'run supabase-admin-users.sql once in the Supabase SQL Editor' : m+hint;
+};
+// An answer that was requested before a change is out of date: ask again, or a deleted row would come back.
+async function ask(list, request){
+  for(;;){
+    while(sending[list]) await pause(60);
+    const at=edits[list], res=await request();
+    if(at===edits[list]) return res;
+  }
+}
+// show() changes the page and returns how to put it back. send() tells the server.
+async function change(lists, { key, show, send, fail }){
+  const mine=turn[key]=(turn[key]||0)+1;
+  for(const l of lists){ edits[l]=(edits[l]||0)+1; sending[l]=(sending[l]||0)+1; }
+  slide=true; const putBack=show(); slide=false;
+  const job=(lane[key]||Promise.resolve()).then(send); // same person or song: one request after the other, so the last tap wins
+  lane[key]=job.catch(()=>{});
+  try{ await job; return true; }
+  catch(e){
+    if(turn[key]===mine){ slide=true; putBack(); slide=false; }
+    toast.error(`${fail}: ${why(e)}`); return false;
+  }finally{ for(const l of lists) sending[l]--; refreshSoon(lists); }
+}
+// once the taps stop, quietly fetch the real numbers of the lists that changed
+const stale=new Set(); let soon;
+function refreshSoon(lists){
+  lists.forEach(l=>stale.add(l)); clearTimeout(soon);
+  soon=setTimeout(()=>{ const now=[...stale]; stale.clear(); now.forEach(l=>LOAD[l]()); }, 800);
+}
+window.addEventListener('beforeunload', e=>{ if(Object.values(sending).some(Boolean)) e.preventDefault(); }); // still saving
+// Redraw a table only when something changed. After a tap, the rows below slide up instead of jumping.
+let slide=false; const calm=matchMedia('(prefers-reduced-motion: reduce)');
+function paint(body, html){
+  if(body._html===html) return false;
+  const from=new Map();
+  if(slide && !calm.matches) for(const r of body.rows) if(r.dataset.k) from.set(r.dataset.k, r.offsetTop);
+  body.innerHTML=body._html=html;
+  if(from.size) for(const r of body.rows){
+    const d=from.get(r.dataset.k)-r.offsetTop;
+    if(d) r.animate([{transform:`translateY(${d}px)`},{transform:'none'}], {duration:180, easing:'cubic-bezier(.2,.8,.2,1)'});
+  }
+  return true;
+}
+const note=(cols, text, color='var(--text-tertiary)')=>`<tr><td colspan="${cols}" style="color:${color}">${text}</td></tr>`;
+// First load: say what went wrong. Later: what is on screen stays, and only a refresh someone asked for (↺) reports it.
+let asked=0;
+const notRefreshed=e=>{ if(asked) toast.error('Could not refresh: '+why(e)); };
+function loadFailed(id, cols, e){
+  const body=$(id); if(!body) return;
+  if(body.rows[0]?.dataset.k) notRefreshed(e);
+  else paint(body, note(cols, esc(why(e)), 'var(--danger)'));
+}
+
+const LOAD={ users:()=>{ const p=loadUsers(); names ||= p; return p; }, stats:loadStats, tracks:loadLeader, events:loadEvents, queue:loadQueue, playlists:loadPlaylistsAdmin, files:loadOrphans, trash:loadTrash, worker:loadHeartbeat };
+let names; // the other lists show owners by email, so their first draw waits for the people
+const loadAll=()=>Promise.all(Object.values(LOAD).map(f=>f()));
+
+function renderStats(s){
+  const items=[
+    ['Tracks', s?.tracks_total??'–'],
+    ['Pending queue', s?.queue_pending??'–'],
+    ['Queue errors', s?.queue_errors??'–'],
+    ['Playlists', s?.playlists_total??'–'],
+    ['Plays (events)', s?.plays_total??'–'],
+    ['Users', s?.approved_total!=null ? `${s.approved_total}/${s.users_total??'?'}` : (s?.users_total??'—')],
+    ['Storage', s?.storage_bytes!=null ? fmtBytes(s.storage_bytes) : '—'],
+  ];
+  $('kpis').innerHTML=items.map(([k,v])=>`<div class="kpi"><small>${esc(k)}</small><strong>${esc(v)}</strong></div>`).join('');
+}
 async function loadStats(){
-  const kpis=$('kpis');
   // v_admin_stats may not exist until sql run — handle gracefully
-  let s=null;
-  const { data, error } = await sb.from('v_admin_stats').select('*').maybeSingle();
-  if(!error) s=data;
-  else {
+  let { data:s, error } = await ask('stats', ()=>sb.from('v_admin_stats').select('*').maybeSingle());
+  if(error && /failed to fetch|networkerror|load failed/i.test(error.message)) return; // keep the numbers that are there
+  if(error){
     // fallback: count directly (admin policies allow)
     const [tracks, queueP, queueE, playlists, plays] = await Promise.all([
       sb.from('tracks').select('id', {count:'exact', head:true}),
@@ -274,43 +380,33 @@ async function loadStats(){
       sb.from('playlists').select('id', {count:'exact', head:true}),
       sb.from('track_events').select('id', {count:'exact', head:true}).eq('event','play')
     ]);
-    s={ tracks_total: tracks.count??0, queue_pending: queueP.count??0, queue_errors: queueE.count??0, playlists_total: playlists.count??0, plays_total: plays.count??0, views_total: 0, queues_total: 0 };
-    if(error && !String(error.message).includes('does not exist')) console.warn('stats fallback', error.message);
+    s={ tracks_total: tracks.count??0, queue_pending: queueP.count??0, queue_errors: queueE.count??0, playlists_total: playlists.count??0, plays_total: plays.count??0 };
+    if(!String(error.message).includes('does not exist')) console.warn('stats fallback', error.message);
   }
-  const items=[
-    ['Tracks', s?.tracks_total??0],
-    ['Pending queue', s?.queue_pending??0],
-    ['Queue errors', s?.queue_errors??0],
-    ['Playlists', s?.playlists_total??0],
-    ['Plays (events)', s?.plays_total??0],
-    ['Users', s?.approved_total!=null ? `${s.approved_total}/${s.users_total??'?'}` : (s?.users_total??'—')],
-    ['Storage', s?.storage_bytes!=null ? fmtBytes(s.storage_bytes) : '—'],
-  ];
-  kpis.innerHTML=items.map(([k,v])=>`<div class="kpi"><small>${esc(k)}</small><strong>${esc(v)}</strong></div>`).join('');
+  renderStats(s);
+  const sum=$('storage-summary');
+  if(sum) sum.innerHTML = s?.storage_bytes!=null ? `<strong style="color:var(--text)">${fmtBytes(s.storage_bytes)}</strong> across ${s.tracks_total??0} tracks (measured from file sizes)` : 'Run supabase-admin-users.sql for measured storage.';
+}
 
-  // leaderboard (with owner, edit, select + trash instead of hard delete)
-  const lb=$('leader-body');
-  const { data: leader, error: e2 } = await sb.from('v_track_leaderboard').select('*').order('plays', {ascending:false}).limit(200);
-  let rows=leader;
-  if(e2){
-    // fallback aggregate client-side from events + tracks
-    const { data: tracks } = await sb.from('tracks').select('id,title,artist,extractor,extractor_id,storage_path,owner_id,file_size,created_at').limit(200);
-    const { data: evs } = await sb.from('track_events').select('track_id,event').in('event',['play','view','queue']).limit(5000);
-    const map={}; (evs||[]).forEach(r=>{ map[r.track_id]=map[r.track_id]||{plays:0,views:0,queues:0}; if(r.event==='play') map[r.track_id].plays++; if(r.event==='view') map[r.track_id].views++; if(r.event==='queue') map[r.track_id].queues++; });
-    rows=(tracks||[]).map(t=>({...t, plays:map[t.id]?.plays||0, views:map[t.id]?.views||0, queues:map[t.id]?.queues||0})).sort((a,b)=>b.plays-a.plays).slice(0,200);
-  }
-  leaderRows = rows||[];
+// leaderboard (with owner, edit, select + trash instead of hard delete)
+async function loadLeader(){
+  try{
+    leaderRows = await ask('tracks', async()=>{
+      const { data, error } = await sb.from('v_track_leaderboard').select('*').order('plays', {ascending:false}).limit(200);
+      let rows=data||[];
+      if(error){
+        // fallback aggregate client-side from events + tracks
+        const tracks = await must(sb.from('tracks').select('id,title,artist,extractor,extractor_id,storage_path,owner_id,file_size,created_at').limit(200));
+        const { data: evs } = await sb.from('track_events').select('track_id,event').in('event',['play','view','queue']).limit(5000);
+        const map={}; (evs||[]).forEach(r=>{ map[r.track_id]=map[r.track_id]||{plays:0,views:0,queues:0}; if(r.event==='play') map[r.track_id].plays++; if(r.event==='view') map[r.track_id].views++; if(r.event==='queue') map[r.track_id].queues++; });
+        rows=(tracks||[]).map(t=>({...t, plays:map[t.id]?.plays||0, views:map[t.id]?.views||0, queues:map[t.id]?.queues||0})).sort((a,b)=>b.plays-a.plays).slice(0,200);
+      }
+      await names; return rows;
+    });
+  }catch(e){ return loadFailed('leader-body', 8, e); }
   selectedTracks = new Set([...selectedTracks].filter(id=>leaderRows.some(r=>r.id===id)));
   updateBulkBar();
   renderLeader();
-  await loadPending();
-  await loadUsers();
-  await loadEvents();
-  await loadQueue();
-  await loadPlaylistsAdmin();
-  await loadStorage();
-  await loadTrash();
-  await loadHeartbeat();
 }
 
 function renderLeader(){
@@ -318,12 +414,13 @@ function renderLeader(){
   pagerInit('tracks', 25);
   const total=leaderRows.length;
   const rows=leaderRows.slice(0, pagers.tracks.shown);
-  if(!total) lb.innerHTML=`<tr><td colspan="8" style="color:var(--text-tertiary)">No data yet — play a track to generate events.</td></tr>`;
-  else lb.innerHTML=rows.map(r=>{
+  const html = !total ? note(8, 'No data yet — play a track to generate events.') : rows.map(r=>{
     const owner = r.owner_id && rosterById[r.owner_id] ? rosterById[r.owner_id].email : (r.owner_id ? r.owner_id.slice(0,8) : '—');
     const checked = selectedTracks.has(r.id) ? 'checked' : '';
-    return `<tr><td><input type="checkbox" data-sel="${esc(r.id)}" ${checked} aria-label="Select track"></td><td title="${esc(r.title)}">${esc((r.title||'').slice(0,40))}</td><td>${esc((r.artist||'').slice(0,24))}</td><td title="${esc(owner)}">${esc(String(owner).slice(0,24))}</td><td>${esc(r.plays||0)}</td><td>${esc(r.views||0)}</td><td>${esc(r.queues||0)}</td><td style="white-space:nowrap"><button class="btn btn-ghost" style="padding:4px 8px" data-edit="${esc(r.id)}" data-title="${esc(r.title||'')}" data-artist="${esc(r.artist||'')}">Edit</button> <button class="btn btn-ghost" style="padding:4px 8px;color:#e8a0a0;border-color:#3a2a2a;background:#1f1414" data-del="${esc(r.id)}" data-title="${esc((r.title||'track').replace(/"/g,'&quot;'))}">Trash</button></td></tr>`;
+    return `<tr data-k="${esc(r.id)}"><td><input type="checkbox" data-sel="${esc(r.id)}" ${checked} aria-label="Select track"></td><td title="${esc(r.title)}">${esc((r.title||'').slice(0,40))}</td><td>${esc((r.artist||'').slice(0,24))}</td><td title="${esc(owner)}">${esc(String(owner).slice(0,24))}</td><td>${esc(r.plays||0)}</td><td>${esc(r.views||0)}</td><td>${esc(r.queues||0)}</td><td style="white-space:nowrap"><button class="btn btn-ghost" style="padding:4px 8px" data-edit="${esc(r.id)}" data-title="${esc(r.title||'')}" data-artist="${esc(r.artist||'')}">Edit</button> <button class="btn btn-ghost" style="padding:4px 8px;color:#e8a0a0;border-color:#3a2a2a;background:#1f1414" data-del="${esc(r.id)}" data-title="${esc(r.title||'track')}">Trash</button></td></tr>`;
   }).join('');
+  setPager('pg-tracks', 'tracks', total);
+  if(!paint(lb, html)) return;
   lb.querySelectorAll('[data-sel]').forEach(cb=> cb.addEventListener('change', ()=>{
     const id=cb.getAttribute('data-sel');
     if(cb.checked) selectedTracks.add(id); else selectedTracks.delete(id);
@@ -337,18 +434,9 @@ function renderLeader(){
       const id=btn.getAttribute('data-del');
       const title=btn.getAttribute('data-title')||'this track';
       if(!confirm(`Move "${title}" to trash?\n\nRow + playlist entries are removed, the MP3 file is KEPT — restore or purge the file from Trash.`)) return;
-      btn.disabled=true; btn.textContent='…';
-      try{
-        await trashTrack(id, false);
-        toast('Moved to trash');
-        await loadStats();
-      }catch(e){
-        toast.error('Trash failed: '+e.message);
-        btn.disabled=false; btn.textContent='Trash';
-      }
+      if(await trashSongs([id])) toast('Moved to trash');
     });
   });
-  setPager('pg-tracks', 'tracks', leaderRows.length);
 }
 
 function renderEvents(){
@@ -376,17 +464,16 @@ function renderEvents(){
   setPager('pg-events', 'events', total, scope);
 }
 async function loadEvents(){
-  evError=''; evRich=false; evTitleMap={};
   // 2-arg RPC (supabase-admin-users.sql) → 1-arg (setup.sql) → raw admin select
   try{
-    const r=await sb.rpc('get_admin_events', {p_limit:200, p_user: evUser||null});
+    const r=await ask('events', ()=>sb.rpc('get_admin_events', {p_limit:200, p_user: evUser||null}));
     if(r.error) throw r.error;
-    eventRows=r.data||[]; evRich=true; renderEvents(); return;
+    eventRows=r.data||[]; evRich=true; evError=''; renderEvents(); return;
   }catch(e1){
     try{
       const r=await sb.rpc('get_admin_events', {p_limit:200});
       if(r.error) throw r.error;
-      eventRows=(r.data||[]).filter(e=>!evUser || e.user_id===evUser); evRich=true; renderEvents(); return;
+      eventRows=(r.data||[]).filter(e=>!evUser || e.user_id===evUser); evRich=true; evError=''; renderEvents(); return;
     }catch(e2){ /* fall through to raw */ }
   }
   try{
@@ -394,11 +481,14 @@ async function loadEvents(){
     if(evUser) q=q.eq('user_id', evUser);
     const r=await q;
     if(r.error) throw r.error;
-    eventRows=r.data||[]; evRich=false;
+    eventRows=r.data||[]; evRich=false; evTitleMap={}; evError='';
     const ids=[...new Set(eventRows.map(e=>e.track_id).filter(Boolean))].slice(0,100);
     if(ids.length){ const {data:ts}=await sb.from('tracks').select('id,title').in('id', ids); (ts||[]).forEach(t=>evTitleMap[t.id]=t.title); }
-    renderEvents();
-  }catch(e){ evError=e.message+' — run supabase-setup.sql'; renderEvents(); }
+    await names; renderEvents();
+  }catch(e){
+    if(eventRows.length) return notRefreshed(e);
+    evError=why(e, ' — run supabase-setup.sql'); renderEvents();
+  }
 }
 function evEmailOf(uid){
   if(!uid) return 'anon';
@@ -434,25 +524,43 @@ function updateBulkBar(){
   c.textContent = selectedTracks.size;
 }
 
-// --- Trash primitives (snapshot row, remove row, optionally delete file) ---
-async function trashTrack(id, deleteFile){
-  const { data: tr, error: e0 } = await sb.from('tracks').select('*').eq('id', id).maybeSingle();
-  if(e0) throw e0;
-  if(!tr) throw new Error('Track not found (already removed?)');
-  const snap={ id: tr.id, title: tr.title, artist: tr.artist, storage_path: tr.storage_path,
-    owner_id: tr.owner_id||null, original_url: tr.original_url||null, canonical_url: tr.canonical_url||null,
-    extractor: tr.extractor||null, thumbnail_url: tr.thumbnail_url||null,
-    duration_sec: tr.duration_sec??null, file_size: tr.file_size??null,
-    file_deleted: !!deleteFile, deleted_by: currentUser?.id||null };
-  const { error: e1 } = await sb.from('deleted_tracks').insert(snap);
-  if(e1) throw e1;
-  if(deleteFile && tr.storage_path){
-    const { error: sErr } = await sb.storage.from('tracks').remove([tr.storage_path]);
-    if(sErr) console.warn('storage delete', sErr.message);
-  }
-  const { error: e2 } = await sb.from('tracks').delete().eq('id', id);
-  if(e2) throw e2;
-  selectedTracks.delete(id);
+// --- Trash primitives: one request per step for the whole selection, not per song ---
+const chunks=(a, n=100)=>Array.from({length:Math.ceil(a.length/n)}, (_,i)=>a.slice(i*n, i*n+n));
+// Snapshot the rows, remove them, then optionally their files. done collects the ids that are really gone.
+async function trashTracks(ids, deleteFile, done=new Set()){
+  const parts=await Promise.allSettled(chunks(ids).map(async part=>{
+    const rows=await must(sb.from('tracks').select('*').in('id', part));
+    part.forEach(id=>{ if(!rows.some(r=>r.id===id)) done.add(id); }); // already removed
+    if(!rows.length) return;
+    await must(sb.from('deleted_tracks').insert(rows.map(tr=>({ id: tr.id, title: tr.title, artist: tr.artist, storage_path: tr.storage_path,
+      owner_id: tr.owner_id||null, original_url: tr.original_url||null, canonical_url: tr.canonical_url||null,
+      extractor: tr.extractor||null, thumbnail_url: tr.thumbnail_url||null,
+      duration_sec: tr.duration_sec??null, file_size: tr.file_size??null,
+      file_deleted: !!deleteFile, deleted_by: currentUser?.id||null }))));
+    (await must(sb.from('tracks').delete().in('id', rows.map(r=>r.id)).select('id'))).forEach(r=>done.add(r.id));
+    if(deleteFile){ // after the rows: if this fails the file shows up under Storage, never a song without sound
+      const { error } = await sb.storage.from('tracks').remove(rows.filter(r=>done.has(r.id) && r.storage_path).map(r=>r.storage_path));
+      if(error) console.warn('storage delete', error.message);
+    }
+  }));
+  const failed=parts.find(p=>p.status==='rejected'); if(failed) throw failed.reason;
+  if(done.size<ids.length) throw new Error(`${ids.length-done.size} of ${ids.length} were not deleted`);
+}
+const SONG_LISTS=['tracks','trash','stats','users','playlists','events','files'];
+function trashSongs(ids){
+  const pick=new Set(ids), gone=leaderRows.filter(r=>pick.has(r.id)), done=new Set();
+  return change(SONG_LISTS, { key:ids[0], fail:'Trash failed',
+    show(){
+      leaderRows=leaderRows.filter(r=>!pick.has(r.id));
+      ids.forEach(id=>selectedTracks.delete(id)); updateBulkBar(); renderLeader();
+      return ()=>{ leaderRows=[...leaderRows, ...gone.filter(r=>!done.has(r.id))].sort((a,b)=>(b.plays||0)-(a.plays||0)); renderLeader(); };
+    },
+    send:()=>trashTracks(ids, false, done) });
+}
+// take one row off a list; the returned function puts it back where it was
+function takeOut(rows, row, draw){
+  const i=rows.indexOf(row); if(i>=0) rows.splice(i,1); draw();
+  return ()=>{ if(i>=0) rows.splice(i,0,row); draw(); };
 }
 async function restoreTrash(deletedAt, rowId){
   const { data: rows, error } = await sb.from('deleted_tracks').select('*').eq('deleted_at', deletedAt).limit(10);
@@ -470,64 +578,71 @@ async function restoreTrash(deletedAt, rowId){
   if(e2) throw e2;
   await sb.from('deleted_tracks').delete().eq('deleted_at', deletedAt).eq('id', snap.id);
 }
+// never remove an MP3 that a song in the library still plays (restored, or added again since)
+async function removeFile(path){
+  if((await must(sb.from('tracks').select('id').eq('storage_path', path).limit(1))).length) throw new Error('a song in the library uses this file');
+  return must(sb.storage.from('tracks').remove([path]));
+}
 async function purgeTrashFile(deletedAt, rowId, path){
   if(!path) throw new Error('No file path');
-  const { error } = await sb.storage.from('tracks').remove([path]);
-  if(error) throw error;
-  await sb.from('deleted_tracks').update({file_deleted:true}).eq('deleted_at', deletedAt).eq('id', rowId);
+  await removeFile(path);
+  await must(sb.from('deleted_tracks').update({file_deleted:true}).eq('deleted_at', deletedAt).eq('id', rowId));
 }
 
-// --- Pending approvals (top-level so manual refresh can reuse it) ---
-function renderPendingRows(data){
-  const body=$('pending-body'); if(!body) return;
-  if(!data?.length) body.innerHTML=`<tr><td colspan="3" style="color:var(--text-tertiary)">No pending — all users approved</td></tr>`;
-  else body.innerHTML=data.map(u=>`<tr><td>${esc(u.email)}</td><td>${fmtDate(u.created_at)}</td><td><button class="btn btn-main" style="padding:4px 10px" data-approve="${esc(u.id)}">Approve</button></td></tr>`).join('');
-  body.querySelectorAll('[data-approve]').forEach(b=>{
-    b.addEventListener('click', async()=>{
-      const id=b.getAttribute('data-approve');
-      b.disabled=true; b.textContent='…';
-      try{
-        const { error } = await sb.rpc('set_approved', {p_user:id, p_approve:true});
-        if(error) throw error;
-        toast('Approved'); await loadPending(); await loadUsers(); await loadStats();
-      }catch(e){ toast.error('Approve failed: '+e.message); }
-      b.disabled=false; b.textContent='Approve';
-    });
-  });
+// --- People: who is waiting, and everyone ---
+let rosterError='', pendingError='';
+const access=u=>u.approved ? 'approved' : u.rejected ? 'rejected' : 'pending';
+async function loadUsers(){
+  const { data, error } = await ask('users', ()=>sb.rpc('get_all_users'));
+  if(error && roster.length && !rosterError) return notRefreshed(error);
+  let people=data; rosterError=pendingError='';
+  if(error){ // older database: at least show who is waiting
+    rosterError=why(error);
+    const r=await sb.rpc('get_pending_users'); people=r.data; pendingError=r.error ? why(r.error) : '';
+  }
+  roster=people||[];
+  rosterById={}; roster.forEach(u=>{ rosterById[u.id]=u; });
+  syncEvUserOptions(); drawPeople();
 }
-async function loadPending(){
+function drawPeople(){ renderPending(); renderUsers(); }
+function renderPending(){
   const body=$('pending-body'); if(!body) return;
-  try{
-    const { data, error } = await sb.rpc('get_pending_users');
-    if(error) throw error;
-    renderPendingRows(data);
-  }catch(e){ body.innerHTML=`<tr><td colspan="3" style="color:var(--danger)">${esc(e.message)}</td></tr>`; }
+  const list=roster.filter(u=>!u.is_admin && access(u)==='pending');
+  const html = pendingError ? note(3, esc(pendingError), 'var(--danger)') : !list.length ? note(3, 'Nobody is waiting') : list.map(u=>`<tr data-k="${esc(u.id)}"><td>${esc(u.email||'—')}</td><td>${fmtDate(u.created_at)}</td><td><button class="btn btn-main" data-approve="${esc(u.id)}">Approve</button> <button class="btn btn-ghost btn-no" data-reject="${esc(u.id)}">Reject</button></td></tr>`).join('');
+  if(paint(body, html)) bindDecide(body);
+}
+// Rows close up right after a tap, so the second half of a double tap would hit the next person: skip it.
+let movedAt=-1e9;
+const steady=()=>performance.now()-movedAt>300;
+function bindDecide(root){
+  movedAt=performance.now();
+  root.querySelectorAll('[data-approve]').forEach(b=> b.addEventListener('click', ()=>{ if(steady()) decide(b.dataset.approve, 'approved', 'Approve'); }));
+  root.querySelectorAll('[data-reject]').forEach(b=> b.addEventListener('click', ()=>{ if(steady()) decide(b.dataset.reject, 'rejected', 'Reject'); }));
+}
+// what: Approve, Reject, Revoke or Undo. Only access changes, never content, so no question first: Undo is enough.
+function decide(id, to, what){
+  const u=rosterById[id]; if(!u) return;
+  const from=access(u); if(from===to) return;
+  const put=state=>{ const x=rosterById[id]; if(x){ x.approved=state==='approved'; x.rejected=state==='rejected'; } drawPeople(); };
+  const [fn, args] = to==='rejected' ? ['set_rejected', {p_reject:true}] : to==='pending' && from==='rejected' ? ['set_rejected', {p_reject:false}] : ['set_approved', {p_approve:to==='approved'}];
+  const said={ approved:'Approved ', rejected:'Rejected ', pending: what==='Revoke' ? 'Access revoked for ' : 'Waiting again: ' }[to];
+  toast(said+(u.email||'this user'), '', what==='Undo' ? null : ()=>decide(id, from, 'Undo'));
+  return change(['users','stats'], { key:id, fail:what+' failed', show(){ put(to); return ()=>put(from); }, send:()=>must(sb.rpc(fn, {p_user:id, ...args})) });
 }
 
 // --- Users roster + drilldown + purge ---
-async function loadUsers(){
-  const body=$('users-body'); if(!body) return;
-  try{
-    const { data, error } = await sb.rpc('get_all_users');
-    if(error) throw error;
-    roster=data||[];
-    rosterById={}; roster.forEach(u=>{ rosterById[u.id]=u; });
-    syncEvUserOptions();
-    renderUsers();
-  }catch(e){
-    body.innerHTML=`<tr><td colspan="8" style="color:var(--danger)">${esc(e.message)} — run supabase-admin-users.sql</td></tr>`;
-  }
-}
 function syncEvUserOptions(){
   const sel=$('ev-user'); if(!sel) return;
   const keep=sel.value;
-  sel.innerHTML='<option value="">All users</option>'+roster.map(u=>`<option value="${esc(u.id)}">${esc(u.email||u.id.slice(0,8))}</option>`).join('');
+  const html='<option value="">All users</option>'+roster.map(u=>`<option value="${esc(u.id)}">${esc(u.email||u.id.slice(0,8))}</option>`).join('');
+  if(sel._html!==html) sel.innerHTML=sel._html=html;
   sel.value=[...sel.options].some(o=>o.value===keep) ? keep : '';
   if(evUser && ![...sel.options].some(o=>o.value===evUser)){ evUser=''; }
 }
 function userStatus(u){
   if(u.is_admin) return '<span class="badge" style="color:var(--accent);border-color:var(--accent-line)">admin</span>';
   if(u.approved) return '<span class="badge">approved</span>';
+  if(u.rejected) return '<span class="badge" style="color:var(--text-tertiary)">rejected</span>';
   return '<span class="badge" style="color:var(--danger);border-color:var(--danger-border)">pending</span>';
 }
 function renderUsers(){
@@ -537,11 +652,12 @@ function renderUsers(){
   pagerInit('users', 25);
   const total=all.length;
   const list=all.slice(0, pagers.users.shown);
-  if(!total){ body.innerHTML=`<tr><td colspan="8" style="color:var(--text-tertiary)">${roster.length?'No users match':'No users yet'}</td></tr>`; setPager('pg-users','users',0); return; }
-  body.innerHTML=list.map(u=>{
+  setPager('pg-users','users', rosterError ? 0 : total);
+  if(rosterError || !total){ paint(body, rosterError ? note(8, esc(rosterError), 'var(--danger)') : note(8, roster.length?'No users match':'No users yet')); return; }
+  const html=list.map(u=>{
     const qp = Number(u.q_pending||0)+0, qe = Number(u.q_errors||0);
     const qcell = (qp||qe) ? `${qp} pend · ${qe} err` : '—';
-    return `<tr>
+    return `<tr data-k="${esc(u.id)}">
       <td title="${esc(u.email||'')}">${esc((u.email||'—').slice(0,34))}</td>
       <td>${userStatus(u)}</td>
       <td>${esc(u.tracks??0)}</td>
@@ -552,26 +668,23 @@ function renderUsers(){
       <td style="white-space:nowrap">
         ${u.approved
           ? `<button class="btn btn-ghost" style="padding:4px 8px" data-revoke="${esc(u.id)}" title="Revoke access (keeps content)">Revoke</button>`
-          : `<button class="btn btn-main" style="padding:4px 8px" data-approve2="${esc(u.id)}">Approve</button>`}
+          : `<button class="btn btn-main" style="padding:4px 8px" data-approve="${esc(u.id)}">Approve</button>${u.is_admin||u.rejected ? '' : ` <button class="btn btn-ghost btn-no" style="padding:4px 8px" data-reject="${esc(u.id)}">Reject</button>`}`}
         ${u.is_admin
           ? `<button class="btn btn-ghost" style="padding:4px 8px" data-unadmin="${esc(u.id)}" title="Remove admin role">Demote</button>`
           : `<button class="btn btn-ghost" style="padding:4px 8px" data-mkadmin="${esc(u.id)}" title="Grant admin role">Admin</button>`}
         <button class="btn btn-ghost" style="padding:4px 8px" data-inspect="${esc(u.id)}">Inspect</button>
-        <button class="btn btn-ghost" style="padding:4px 8px;color:#e8a0a0" data-purge="${esc(u.id)}" data-email="${esc((u.email||'user').replace(/"/g,'&quot;'))}" title="Trash tracks, cancel queue, delete playlists, revoke">Purge</button>
+        <button class="btn btn-ghost" style="padding:4px 8px;color:#e8a0a0" data-purge="${esc(u.id)}" data-email="${esc(u.email||'user')}" title="Trash tracks, cancel queue, delete playlists, revoke">Purge</button>
       </td>
     </tr>`;
   }).join('');
-  bindUserActions(body);
-  setPager('pg-users','users',total);
+  if(paint(body, html)) bindUserActions(body);
 }
 function bindUserActions(root){
-  root.querySelectorAll('[data-approve2]').forEach(b=> b.addEventListener('click', async()=>{
-    b.disabled=true; try{ const {error}=await sb.rpc('set_approved',{p_user:b.dataset.approve2,p_approve:true}); if(error) throw error; toast('Approved'); await loadUsers(); await loadPending(); await loadStats(); }catch(e){ toast.error(e.message); } b.disabled=false;
-  }));
-  root.querySelectorAll('[data-revoke]').forEach(b=> b.addEventListener('click', async()=>{
-    const u=rosterById[b.dataset.revoke]; const em=u?.email||'this user';
-    if(!confirm(`Revoke access for ${em}?\n\nThey lose the library immediately. Their tracks, queue and playlists are KEPT (use Purge to remove content too).`)) return;
-    b.disabled=true; try{ const {error}=await sb.rpc('set_approved',{p_user:b.dataset.revoke,p_approve:false}); if(error) throw error; toast('Access revoked'); await loadUsers(); await loadPending(); await loadStats(); }catch(e){ toast.error(e.message); } b.disabled=false;
+  bindDecide(root);
+  root.querySelectorAll('[data-revoke]').forEach(b=> b.addEventListener('click', ()=>{
+    const id=b.dataset.revoke;
+    if(!confirm(`Revoke access for ${rosterById[id]?.email||'this user'}?\n\nThey lose the library immediately. Their tracks, queue and playlists are KEPT (use Purge to remove content too).`)) return;
+    decide(id, 'pending', 'Revoke');
   }));
   root.querySelectorAll('[data-mkadmin]').forEach(b=> b.addEventListener('click', async()=>{
     if(!confirm('Grant admin role? Admins can delete anything and manage users.')) return;
@@ -617,27 +730,39 @@ async function purgeUser(uid, email){
   if(!confirm(`PURGE ${email}?\n\n1. Their tracks → trash (files deleted)\n2. Their queue rows → cancelled\n3. Their playlists → deleted\n4. Access → revoked\n\nCannot undo.`)) return;
   if(!confirm(`Really purge ${email}? Last chance.`)) return;
   toast('Purging…');
-  try{
-    const { data: trs } = await sb.from('tracks').select('id').eq('owner_id', uid).limit(500);
-    let n=0;
-    for(const t of (trs||[])){ try{ await trashTrack(t.id, true); n++; }catch(e){ console.warn('purge track', t.id, e.message); } }
-    await sb.from('ingest_queue').delete().eq('owner_id', uid);
-    await sb.from('playlists').delete().eq('owner_id', uid);
-    await sb.rpc('set_approved', {p_user:uid, p_approve:false});
-    toast(`Purged ${email} (${n} tracks)`);
-    await loadUsers(); await loadPending(); await loadStats(); await loadTrash();
-  }catch(e){ toast.error('Purge failed: '+e.message); }
+  const theirs=r=>r.owner_id===uid, done=new Set();
+  const ok=await change(Object.keys(LOAD), { key:uid, fail:'Purge failed',
+    show(){
+      const was=[leaderRows, queueRows, playlistRows], u=rosterById[uid], approved=u?.approved;
+      const draw=()=>{ renderLeader(); renderQueue(); renderPlaylistsList(); drawPeople(); };
+      leaderRows=leaderRows.filter(r=>!theirs(r)); queueRows=queueRows.filter(r=>!theirs(r)); playlistRows=playlistRows.filter(r=>!theirs(r));
+      if(u) u.approved=false; draw();
+      return ()=>{ [leaderRows, queueRows, playlistRows]=was; leaderRows=leaderRows.filter(r=>!done.has(r.id)); if(u) u.approved=approved; draw(); };
+    },
+    async send(){
+      await must(sb.rpc('set_approved', {p_user:uid, p_approve:false})); // access first: nothing new comes in meanwhile
+      await Promise.all([
+        must(sb.from('ingest_queue').delete().eq('owner_id', uid)),
+        must(sb.from('playlists').delete().eq('owner_id', uid)),
+        (async()=>{
+          for(;;){
+            const ids=(await must(sb.from('tracks').select('id').eq('owner_id', uid).limit(500))).map(t=>t.id);
+            if(!ids.length) return;
+            await trashTracks(ids, true, done);
+          }
+        })()
+      ]);
+    } });
+  if(ok) toast(`Purged ${email} (${done.size} tracks)`);
 }
 
 // --- Queue: owner column, filters, retry, cancel ---
 async function loadQueue(){
   const body=$('queue-body'); if(!body) return;
   try{
-    const { data, error } = await sb.from('ingest_queue').select('id,original_url,owner_id,status,error,attempts,created_at').order('created_at',{ascending:false}).limit(200);
-    if(error) throw error;
-    queueRows=data||[];
+    queueRows=await ask('queue', async()=>{ const rows=await must(sb.from('ingest_queue').select('id,original_url,owner_id,status,error,attempts,created_at').order('created_at',{ascending:false}).limit(200)); await names; return rows; });
     renderQueue();
-  }catch(e){ body.innerHTML=`<tr><td colspan="6" style="color:var(--danger)">${esc(e.message)}</td></tr>`; }
+  }catch(e){ loadFailed('queue-body', 6, e); }
 }
 function renderQueue(){
   const body=$('queue-body'); if(!body) return;
@@ -646,30 +771,37 @@ function renderQueue(){
   const total=all.length;
   const list=all.slice(0, pagers.queue.shown);
   document.querySelectorAll('#queue-filters .qf').forEach(b=> b.classList.toggle('btn-main', b.dataset.qf===queueFilter));
-  if(!total){ body.innerHTML=`<tr><td colspan="6" style="color:var(--text-tertiary)">No ${queueFilter==='all'?'':queueFilter+' '}queue rows</td></tr>`; setPager('pg-queue','queue',0); return; }
-  body.innerHTML=list.map(r=>{
+  setPager('pg-queue','queue',total,queueFilter==='all'?'':' · '+queueFilter);
+  if(!total){ paint(body, note(6, `No ${queueFilter==='all'?'':queueFilter+' '}queue rows`)); return; }
+  const html=list.map(r=>{
     const owner=r.owner_id && rosterById[r.owner_id] ? rosterById[r.owner_id].email : (r.owner_id? r.owner_id.slice(0,8) : '—');
     const st=r.status==='error'?`<span class="badge-err">error${r.attempts?` ×${r.attempts}`:''}</span>`:`<span class="badge">${esc(r.status)}</span>`;
     const acts=[
       r.status==='error' ? `<button class="btn btn-ghost" style="padding:4px 8px" data-retry="${esc(r.id)}">Retry</button>` : '',
       (r.status==='pending'||r.status==='error') ? `<button class="btn btn-ghost" style="padding:4px 8px;color:#e8a0a0" data-cancel="${esc(r.id)}">Cancel</button>` : ''
     ].join(' ');
-    return `<tr><td title="${esc(r.original_url)}">${esc(r.original_url.slice(0,34))}</td><td title="${esc(owner)}">${esc(String(owner).slice(0,22))}</td><td>${st}</td><td>${esc((r.error||'').slice(0,36))}</td><td>${fmtDate(r.created_at)}</td><td style="white-space:nowrap">${acts}</td></tr>`;
+    return `<tr data-k="${esc(r.id)}"><td title="${esc(r.original_url)}">${esc(r.original_url.slice(0,34))}</td><td title="${esc(owner)}">${esc(String(owner).slice(0,22))}</td><td>${st}</td><td>${esc((r.error||'').slice(0,36))}</td><td>${fmtDate(r.created_at)}</td><td style="white-space:nowrap">${acts}</td></tr>`;
   }).join('');
+  if(!paint(body, html)) return;
+  const row=id=>queueRows.find(r=>r.id===id);
   body.querySelectorAll('[data-retry]').forEach(b=> b.addEventListener('click', async()=>{
-    b.disabled=true; try{ const {error}=await sb.rpc('retry_queue',{p_id:b.dataset.retry}); if(error) throw error; toast('Re-queued'); await loadQueue(); await loadStats(); }catch(e){ toast.error(e.message); } b.disabled=false;
+    const id=b.dataset.retry, r=row(id), was={...r};
+    if(await change(['queue','stats','users'], { key:id, fail:'Retry failed',
+      show(){ Object.assign(r, {status:'pending', error:null}); renderQueue(); return ()=>{ Object.assign(r, was); renderQueue(); }; },
+      send:()=>must(sb.rpc('retry_queue', {p_id:id})) })) toast('Re-queued');
   }));
   body.querySelectorAll('[data-cancel]').forEach(b=> b.addEventListener('click', async()=>{
     if(!confirm('Cancel this queued URL?')) return;
-    b.disabled=true; try{ const {error}=await sb.from('ingest_queue').delete().eq('id', b.dataset.cancel); if(error) throw error; toast('Cancelled'); await loadQueue(); await loadStats(); }catch(e){ toast.error(e.message); } b.disabled=false;
+    const id=b.dataset.cancel;
+    if(await change(['queue','stats','users'], { key:id, fail:'Cancel failed',
+      show:()=>takeOut(queueRows, row(id), renderQueue),
+      send:async()=>deleted(await must(sb.from('ingest_queue').delete().eq('id', id).select('id'))) })) toast('Cancelled');
   }));
-  setPager('pg-queue','queue',total,queueFilter==='all'?'':' · '+queueFilter);
 }
 
 // --- Worker heartbeat ---
 async function loadHeartbeat(){
   const bar=$('worker-banner'); if(!bar) return;
-  bar.style.display='none';
   try{
     const { data, error } = await sb.rpc('get_worker_status');
     if(error) throw error;
@@ -678,8 +810,8 @@ async function loadHeartbeat(){
     const lastDone=w.last_done_at ? new Date(w.last_done_at) : null;
     const idleMin=lastDone ? Math.round((Date.now()-lastDone.getTime())/60000) : null;
     const dead=(pend>0 && (idleMin==null || idleMin>30)) || stale>0;
+    if(dead!==(bar.style.display==='block')){ bar.style.display = dead ? 'block' : 'none'; movedAt=performance.now(); }
     if(dead){
-      bar.style.display='block';
       bar.innerHTML=`<strong>Worker may be offline.</strong> ${pend} item(s) waiting${stale?`, ${stale} stale processing`:''}${idleMin!=null?`, last finished ${idleMin} min ago`:', nothing ever finished'}. Run on laptop: <code>node tools/ingest.js --watch</code>${errs?` · ${errs} error(s) need retry`:''}`;
     }
   }catch(e){ /* heartbeat needs supabase-admin-users.sql — silent */ }
@@ -690,61 +822,60 @@ let playlistRows=[], playlistCounts={};
 async function loadPlaylistsAdmin(){
   const body=$('playlists-body'); if(!body) return;
   try{
-    const [pls, pts] = await Promise.all([
+    const [pls, pts] = await ask('playlists', async()=>(await Promise.all([
       sb.from('playlists').select('id,name,owner_id,created_at').order('created_at',{ascending:false}).limit(200),
-      sb.from('playlist_tracks').select('playlist_id')
-    ]);
+      sb.from('playlist_tracks').select('playlist_id'),
+      names
+    ])));
     if(pls.error) throw pls.error;
     playlistCounts={}; (pts.data||[]).forEach(r=>{ playlistCounts[r.playlist_id]=(playlistCounts[r.playlist_id]||0)+1; });
     playlistRows=pls.data||[];
     renderPlaylistsList();
-  }catch(e){ body.innerHTML=`<tr><td colspan="5" style="color:var(--danger)">${esc(e.message)}</td></tr>`; setPager('pg-playlists','playlists',0); }
+  }catch(e){ loadFailed('playlists-body', 5, e); }
 }
 function renderPlaylistsList(){
   const body=$('playlists-body'); if(!body) return;
   pagerInit('playlists', 25);
   const total=playlistRows.length;
   const list=playlistRows.slice(0, pagers.playlists.shown);
-  if(!total){ body.innerHTML=`<tr><td colspan="5" style="color:var(--text-tertiary)">No playlists</td></tr>`; setPager('pg-playlists','playlists',0); return; }
-  body.innerHTML=list.map(p=>{
+  setPager('pg-playlists','playlists',total);
+  if(!total){ paint(body, note(5, 'No playlists')); return; }
+  const html=list.map(p=>{
     const owner=p.owner_id && rosterById[p.owner_id] ? rosterById[p.owner_id].email : (p.owner_id? p.owner_id.slice(0,8):'—');
-    return `<tr><td>${esc(p.name)}</td><td title="${esc(owner)}">${esc(String(owner).slice(0,24))}</td><td>${playlistCounts[p.id]||0}</td><td>${fmtDate(p.created_at)}</td><td><button class="btn btn-ghost" style="padding:4px 8px;color:#e8a0a0" data-delpl="${esc(p.id)}" data-name="${esc((p.name||'').replace(/"/g,'&quot;'))}">Delete</button></td></tr>`;
+    return `<tr data-k="${esc(p.id)}"><td>${esc(p.name)}</td><td title="${esc(owner)}">${esc(String(owner).slice(0,24))}</td><td>${playlistCounts[p.id]||0}</td><td>${fmtDate(p.created_at)}</td><td><button class="btn btn-ghost" style="padding:4px 8px;color:#e8a0a0" data-delpl="${esc(p.id)}" data-name="${esc(p.name||'')}">Delete</button></td></tr>`;
   }).join('');
+  if(!paint(body, html)) return;
   body.querySelectorAll('[data-delpl]').forEach(b=> b.addEventListener('click', async()=>{
     if(!confirm(`Delete playlist "${b.dataset.name||'?'}"? Songs stay in the library.`)) return;
-    b.disabled=true; try{ const {error}=await sb.from('playlists').delete().eq('id', b.dataset.delpl); if(error) throw error; toast('Playlist deleted'); await loadPlaylistsAdmin(); await loadStats(); }catch(e){ toast.error('Delete failed (run supabase-admin-users.sql for the admin policy): '+e.message); } b.disabled=false;
+    const id=b.dataset.delpl;
+    if(await change(['playlists','stats','users'], { key:id, fail:'Delete failed',
+      show:()=>takeOut(playlistRows, playlistRows.find(p=>p.id===id), renderPlaylistsList),
+      send:async()=>deleted(await must(sb.from('playlists').delete().eq('id', id).select('id'))) })) toast('Playlist deleted');
   }));
-  setPager('pg-playlists','playlists',total);
 }
 
 // --- Storage: measured usage + orphans ---
 let orphanRows=[];
-async function loadStorage(){
-  const sum=$('storage-summary'), body=$('orphans-body');
-  try{
-    const { data: s } = await sb.from('v_admin_stats').select('storage_bytes,tracks_total').maybeSingle();
-    if(sum) sum.innerHTML = s ? `<strong style="color:var(--text)">${fmtBytes(s.storage_bytes)}</strong> across ${s.tracks_total??0} tracks (measured from file sizes)` : 'Run supabase-admin-users.sql for measured storage.';
-  }catch{ if(sum) sum.textContent='Storage stats unavailable'; }
-  if(!body) return;
-  try{
-    const { data, error } = await sb.rpc('get_orphan_files');
-    if(error) throw error;
-    orphanRows=data||[];
-    renderOrphans();
-  }catch(e){ body.innerHTML=`<tr><td colspan="4" style="color:var(--text-tertiary)">${esc(e.message)} — run supabase-admin-users.sql</td></tr>`; setPager('pg-orphans','orphans',0); }
+async function loadOrphans(){
+  try{ orphanRows=await ask('files', ()=>must(sb.rpc('get_orphan_files'))); renderOrphans(); }
+  catch(e){ loadFailed('orphans-body', 4, e); }
 }
 function renderOrphans(){
   const body=$('orphans-body'); if(!body) return;
   pagerInit('orphans', 25);
   const total=orphanRows.length;
   const rows=orphanRows.slice(0, pagers.orphans.shown);
-  if(!total){ body.innerHTML=`<tr><td colspan="4" style="color:var(--text-tertiary)">No orphan files — bucket matches the library</td></tr>`; setPager('pg-orphans','orphans',0); return; }
-  body.innerHTML=rows.map(f=>`<tr><td title="${esc(f.name)}">${esc(f.name.slice(0,40))}</td><td>${fmtBytes(f.bytes)}</td><td>${fmtDate(f.created)}</td><td><button class="btn btn-ghost" style="padding:4px 8px;color:#e8a0a0" data-orphan="${esc(f.name)}">Delete</button></td></tr>`).join('');
-  body.querySelectorAll('[data-orphan]').forEach(b=> b.addEventListener('click', async()=>{
-    if(!confirm(`Delete orphan file?\n${b.dataset.orphan}\nNo track references it.`)) return;
-    b.disabled=true; try{ const {error}=await sb.storage.from('tracks').remove([b.dataset.orphan]); if(error) throw error; toast('Orphan deleted'); await loadStorage(); await loadStats(); }catch(e){ toast.error(e.message); } b.disabled=false;
-  }));
   setPager('pg-orphans','orphans',total);
+  if(!total){ paint(body, note(4, 'No orphan files — bucket matches the library')); return; }
+  const html=rows.map(f=>`<tr data-k="${esc(f.name)}"><td title="${esc(f.name)}">${esc(f.name.slice(0,40))}</td><td>${fmtBytes(f.bytes)}</td><td>${fmtDate(f.created)}</td><td><button class="btn btn-ghost" style="padding:4px 8px;color:#e8a0a0" data-orphan="${esc(f.name)}">Delete</button></td></tr>`).join('');
+  if(!paint(body, html)) return;
+  body.querySelectorAll('[data-orphan]').forEach(b=> b.addEventListener('click', async()=>{
+    const name=b.dataset.orphan;
+    if(!confirm(`Delete orphan file?\n${name}\nNo track references it.`)) return;
+    if(await change(['files'], { key:name, fail:'Delete failed',
+      show:()=>takeOut(orphanRows, orphanRows.find(f=>f.name===name), renderOrphans),
+      send:async()=>deleted(await removeFile(name)) })) toast('Orphan deleted');
+  }));
 }
 
 // --- Trash: restore or purge files ---
@@ -752,33 +883,38 @@ let trashRows=[];
 async function loadTrash(){
   const body=$('trash-body'); if(!body) return;
   try{
-    const { data, error } = await sb.from('deleted_tracks').select('*').order('deleted_at',{ascending:false}).limit(200);
-    if(error) throw error;
-    trashRows=data||[];
+    trashRows=await ask('trash', ()=>must(sb.from('deleted_tracks').select('*').order('deleted_at',{ascending:false}).limit(200)));
     renderTrashList();
-  }catch(e){ body.innerHTML=`<tr><td colspan="4" style="color:var(--danger)">${esc(e.message)}</td></tr>`; setPager('pg-trash','trash',0); }
+  }catch(e){ loadFailed('trash-body', 4, e); }
 }
 function renderTrashList(){
   const body=$('trash-body'); if(!body) return;
   pagerInit('trash', 25);
   const total=trashRows.length;
   const rows=trashRows.slice(0, pagers.trash.shown);
-  if(!total){ body.innerHTML=`<tr><td colspan="4" style="color:var(--text-tertiary)">Trash is empty</td></tr>`; setPager('pg-trash','trash',0); return; }
-  body.innerHTML=rows.map(r=>{
+  setPager('pg-trash','trash',total);
+  if(!total){ paint(body, note(4, 'Trash is empty')); return; }
+  const html=rows.map(r=>{
     const canRestore = !r.file_deleted && !!r.original_url;
-    return `<tr><td title="${esc(r.title||'')}">${esc((r.title||'—').slice(0,34))}</td><td>${fmtDate(r.deleted_at)}</td><td>${r.file_deleted?'<span class="badge-err">purged</span>':'<span class="badge">kept</span>'}</td><td style="white-space:nowrap">
+    return `<tr data-k="${esc(r.deleted_at+r.id)}"><td title="${esc(r.title||'')}">${esc((r.title||'—').slice(0,34))}</td><td>${fmtDate(r.deleted_at)}</td><td>${r.file_deleted?'<span class="badge-err">purged</span>':'<span class="badge">kept</span>'}</td><td style="white-space:nowrap">
       ${canRestore?`<button class="btn btn-ghost" style="padding:4px 8px" data-restore="${esc(r.deleted_at)}" data-rid="${esc(r.id)}">Restore</button>`:''}
       ${(!r.file_deleted && r.storage_path)?`<button class="btn btn-ghost" style="padding:4px 8px;color:#e8a0a0" data-purgefile="${esc(r.deleted_at)}" data-rid="${esc(r.id)}" data-path="${esc(r.storage_path)}">Delete file</button>`:''}
     </td></tr>`;
   }).join('');
+  if(!paint(body, html)) return;
+  const entry=(at, id)=>trashRows.find(r=>r.deleted_at===at && r.id===id);
   body.querySelectorAll('[data-restore]').forEach(b=> b.addEventListener('click', async()=>{
-    b.disabled=true; try{ await restoreTrash(b.dataset.restore, b.dataset.rid); toast('Restored to library'); await loadTrash(); await loadStats(); }catch(e){ toast.error(e.message); } b.disabled=false;
+    const at=b.dataset.restore, id=b.dataset.rid;
+    if(await change(SONG_LISTS, { key:id, fail:'Restore failed',
+      show:()=>takeOut(trashRows, entry(at, id), renderTrashList), send:()=>restoreTrash(at, id) })) toast('Restored to library');
   }));
   body.querySelectorAll('[data-purgefile]').forEach(b=> b.addEventListener('click', async()=>{
     if(!confirm('Permanently delete the MP3? The trash entry stays as audit, but restore becomes impossible.')) return;
-    b.disabled=true; try{ await purgeTrashFile(b.dataset.purgefile, b.dataset.rid, b.dataset.path); toast('File purged'); await loadTrash(); await loadStorage(); }catch(e){ toast.error(e.message); } b.disabled=false;
+    const at=b.dataset.purgefile, id=b.dataset.rid, r=entry(at, id), path=b.dataset.path;
+    if(await change(['trash','files'], { key:id, fail:'Delete failed',
+      show(){ r.file_deleted=true; renderTrashList(); return ()=>{ r.file_deleted=false; renderTrashList(); }; },
+      send:()=>purgeTrashFile(at, id, path) })) toast('File purged');
   }));
-  setPager('pg-trash','trash',total);
 }
 
 // --- Edit track metadata ---
@@ -801,47 +937,52 @@ $('edit-save')?.addEventListener('click', async()=>{
   try{
     const { error } = await sb.from('tracks').update({title, artist: artist||null}).eq('id', editId);
     if(error) throw error;
-    toast('Saved'); closeEdit(); await loadStats();
+    toast('Saved'); closeEdit(); await loadLeader();
   }catch(e){ toast.error('Save failed (run supabase-admin-users.sql for the admin policy): '+e.message); }
 });
 
-async function init(){
-  const { data:{session} } = await sb.auth.getSession();
-  currentUser=session?.user||null;
-  renderAuth();
-  const ok=await checkAdmin();
-  if(ok) await loadStats();
+async function start(){
+  if(!await checkAdmin()) return;
+  if(!$('kpis').children.length) renderStats(); // holds the place, so nothing jumps when the numbers arrive
+  await loadAll();
 }
-sb.auth.onAuthStateChange(async(_,s)=>{ currentUser=s?.user||null; renderAuth(); const ok=await checkAdmin(); if(ok) await loadStats(); });
-$('refresh-btn')?.addEventListener('click', loadStats);
-$('refresh-pending')?.addEventListener('click', async()=>{
-  const b=$('refresh-pending'); if(b) b.textContent='…';
-  try{ await loadPending(); } finally { if(b) b.textContent='↺'; }
+// Coming back to the tab and renewed logins arrive here too: only a different person starts the page again.
+let sessionUid;
+function applySession(s){
+  currentUser=s?.user||null;
+  const uid=currentUser?.id||null; if(uid===sessionUid) return;
+  sessionUid=uid; renderAuth(); start();
+}
+sb.auth.onAuthStateChange((_,s)=>{ setTimeout(()=>applySession(s), 0); });
+let leftAt=0;
+document.addEventListener('visibilitychange', ()=>{ // someone may have signed up meanwhile: refresh quietly
+  if(document.hidden) leftAt=Date.now();
+  else if(leftAt && Date.now()-leftAt>5000 && $('dash').style.display==='block') loadAll();
 });
-$('refresh-users')?.addEventListener('click', loadUsers);
+const refresher=(id, load)=>$(id)?.addEventListener('click', async e=>{
+  const b=e.currentTarget, label=b.textContent; b.disabled=true; b.textContent='…';
+  asked++;
+  try{ await load(); } finally { asked--; b.textContent=label; b.disabled=false; }
+});
+refresher('refresh-btn', loadAll);
+refresher('refresh-pending', loadUsers);
+refresher('refresh-users', loadUsers);
 $('user-search')?.addEventListener('input', ()=>{ pagerReset('users'); renderUsers(); });
 $('ev-user')?.addEventListener('change', e=>{ filterEventsToUser(e.target.value); });
 $('ev-type')?.addEventListener('change', e=>{ evType=e.target.value||'all'; pagerReset('events'); renderEvents(); });
-$('refresh-playlists')?.addEventListener('click', loadPlaylistsAdmin);
-$('refresh-storage')?.addEventListener('click', loadStorage);
-$('refresh-trash')?.addEventListener('click', loadTrash);
+refresher('refresh-playlists', loadPlaylistsAdmin);
+refresher('refresh-storage', ()=>Promise.all([loadOrphans(), loadStats()]));
+refresher('refresh-trash', loadTrash);
 document.querySelectorAll('#queue-filters .qf').forEach(b=> b.addEventListener('click', ()=>{
   queueFilter=b.dataset.qf; pagerReset('queue'); renderQueue();
 }));
 $('bulk-del-btn')?.addEventListener('click', async()=>{
   if(!selectedTracks.size) return;
-  const n=selectedTracks.size;
-  if(!confirm(`Move ${n} track(s) to trash?\n\nFiles are KEPT — restore or purge them from Trash.`)) return;
-  toast(`Trashing ${n}…`);
-  let ok=0, fail=0;
-  for(const id of [...selectedTracks]){
-    try{ await trashTrack(id, false); ok++; }catch(e){ console.warn('bulk trash', id, e.message); fail++; }
-  }
-  toast(`Trashed ${ok}${fail?` (${fail} failed)`:''}`);
-  await loadStats(); await loadTrash();
+  const ids=[...selectedTracks];
+  if(!confirm(`Move ${ids.length} track(s) to trash?\n\nFiles are KEPT — restore or purge them from Trash.`)) return;
+  if(await trashSongs(ids)) toast(`Trashed ${ids.length}`);
 });
 document.addEventListener('keydown', e=>{ if(e.key==='Escape') closeEdit(); });
-init();
 </script>
 </body>
 </html>

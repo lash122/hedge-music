@@ -6,12 +6,25 @@
 -- ============================================================
 
 -- ------------------------------------------------------------
--- 1. USER ROSTER + STATS (single round trip for the Users card)
+-- 0. REJECTED SIGN-UPS (a "no" is remembered; the account itself is kept)
+-- No policies on purpose: only the admin functions below read or change it.
 -- ------------------------------------------------------------
+create table if not exists public.rejected_users (
+  user_id uuid primary key references auth.users(id) on delete cascade,
+  rejected_by uuid references auth.users(id) on delete set null,
+  rejected_at timestamptz not null default now()
+);
+alter table public.rejected_users enable row level security;
+
+-- ------------------------------------------------------------
+-- 1. USER ROSTER + STATS (single round trip for the Users + Pending cards)
+-- (dropped first: "rejected" was added, and Postgres can't replace a function with new columns)
+-- ------------------------------------------------------------
+drop function if exists public.get_all_users();
 create or replace function public.get_all_users()
 returns table (
   id uuid, email text, created_at timestamptz,
-  approved boolean, is_admin boolean,
+  approved boolean, is_admin boolean, rejected boolean,
   tracks bigint, q_pending bigint, q_errors bigint,
   playlists bigint, plays bigint, bytes bigint
 )
@@ -19,6 +32,7 @@ language sql stable security definer set search_path = public as $$
   select u.id, u.email, u.created_at,
          (a.user_id is not null) as approved,
          (ad.user_id is not null) as is_admin,
+         (r.user_id is not null) as rejected,
          coalesce(t.tracks, 0) as tracks,
          coalesce(q.q_pending, 0) as q_pending,
          coalesce(q.q_errors, 0) as q_errors,
@@ -28,6 +42,7 @@ language sql stable security definer set search_path = public as $$
   from auth.users u
   left join public.approved_users a on a.user_id = u.id
   left join public.admin_users ad on ad.user_id = u.id
+  left join public.rejected_users r on r.user_id = u.id
   left join (select owner_id, count(*) as tracks, coalesce(sum(file_size),0)::bigint as bytes
              from public.tracks group by owner_id) t on t.owner_id = u.id
   left join (select owner_id,
@@ -45,7 +60,8 @@ revoke all on function public.get_all_users() from public;
 grant execute on function public.get_all_users() to authenticated;
 
 -- ------------------------------------------------------------
--- 2. APPROVE / REVOKE (revoke = remove row; keeps content + auth user)
+-- 2. APPROVE / REVOKE / REJECT (all keep the content and the account)
+-- revoke = back to the pending list, reject = no access and off the pending list
 -- ------------------------------------------------------------
 create or replace function public.set_approved(p_user uuid, p_approve boolean)
 returns boolean
@@ -56,6 +72,7 @@ begin
     insert into public.approved_users(user_id, approved_by)
     values (p_user, auth.uid())
     on conflict (user_id) do nothing;
+    delete from public.rejected_users where user_id = p_user;
   else
     delete from public.approved_users where user_id = p_user;
   end if;
@@ -63,6 +80,28 @@ begin
 end $$;
 revoke all on function public.set_approved(uuid, boolean) from public;
 grant execute on function public.set_approved(uuid, boolean) to authenticated;
+
+-- p_reject false = take the rejection back (the person is pending again)
+create or replace function public.set_rejected(p_user uuid, p_reject boolean)
+returns boolean
+language plpgsql security definer set search_path = public as $$
+begin
+  if not public.is_admin() then raise exception 'not admin'; end if;
+  if p_reject then
+    if exists (select 1 from public.admin_users where user_id = p_user) then
+      raise exception 'cannot reject an admin';
+    end if;
+    delete from public.approved_users where user_id = p_user;
+    insert into public.rejected_users(user_id, rejected_by)
+    values (p_user, auth.uid())
+    on conflict (user_id) do nothing;
+  else
+    delete from public.rejected_users where user_id = p_user;
+  end if;
+  return true;
+end $$;
+revoke all on function public.set_rejected(uuid, boolean) from public;
+grant execute on function public.set_rejected(uuid, boolean) to authenticated;
 
 -- ------------------------------------------------------------
 -- 3. GRANT / REVOKE ADMIN (can never remove the last admin)
@@ -154,6 +193,10 @@ alter table public.deleted_tracks add column if not exists file_deleted boolean 
 drop policy if exists "admin update deleted" on public.deleted_tracks;
 create policy "admin update deleted" on public.deleted_tracks
   for update to authenticated using (public.is_admin()) with check (public.is_admin());
+-- a restored song leaves the trash (without this its entry stayed, still offering "Delete file")
+drop policy if exists "admin delete deleted" on public.deleted_tracks;
+create policy "admin delete deleted" on public.deleted_tracks
+  for delete to authenticated using (public.is_admin());
 
 -- ------------------------------------------------------------
 -- 7. ORPHAN MP3 REPORT (files in bucket with no track row)
@@ -174,6 +217,7 @@ grant execute on function public.get_orphan_files() to authenticated;
 
 -- ------------------------------------------------------------
 -- 8. MEASURED STORAGE + USER COUNTS on the stats view
+-- (a view skips row level security, so "admins only" has to be checked inside it)
 -- ------------------------------------------------------------
 create or replace view public.v_admin_stats as
   select
@@ -187,7 +231,8 @@ create or replace view public.v_admin_stats as
     (select count(*) from public.track_events where event='queue') as queues_total,
     (select count(*) from auth.users) as users_total,
     (select count(*) from public.approved_users) as approved_total,
-    (select coalesce(sum(file_size),0) from public.tracks) as storage_bytes;
+    (select coalesce(sum(file_size),0) from public.tracks) as storage_bytes
+  where public.is_admin();
 
 -- ------------------------------------------------------------
 -- 9. EVENTS PER USER (signature change → drop first, then recreate)
@@ -212,6 +257,7 @@ revoke all on function public.get_admin_events(int, uuid) from public;
 grant execute on function public.get_admin_events(int, uuid) to authenticated;
 
 -- leaderboard with owner (emails resolved client-side from get_all_users roster)
+-- admins only: without the check anyone, even logged out, could read every title and artist here
 -- NOTE: plain CREATE (not OR REPLACE): owner_id is inserted mid-column-list,
 -- which Postgres rejects on replace (42P16). No DB objects depend on this view.
 drop view if exists public.v_track_leaderboard;
@@ -223,4 +269,9 @@ create view public.v_track_leaderboard as
     count(*) filter (where e.event='queue') as queues
   from public.tracks t
   left join public.track_events e on e.track_id = t.id
+  where public.is_admin()
   group by t.id;
+revoke all on public.v_track_leaderboard from anon;
+
+-- let the API see the new functions right away
+notify pgrst, 'reload schema';

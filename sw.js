@@ -1,25 +1,29 @@
 // Single version source for the app shell. Bump on every deploy that changes
-// music.html / music.js / music.css / admin.html / index.html / manifest.json.
-const CACHE = 'hedge-music-v29';
+// music.html / music.js / music.css / index.html / manifest.json.
+const CACHE = 'hedge-music-v30';
 const TRACK_CACHE = 'tracks-v1';
 const TRACK_CACHE_MAX = 30; // LRU bound — phone storage protection
-const APP_SHELL = [
+const CORE = ['./music.html', './music.css', './music.js']; // a version without these is unusable
+const EXTRA = [
   './',
   './index.html',
-  './music.html',
-  './admin.html',
-  './music.css',
-  './music.js',
   './manifest.json',
   './icons/icon-192.png',
   './icons/icon-512.png',
   './icons/icon-maskable-192.png',
-  './icons/icon-maskable-512.png'
+  './icons/icon-maskable-512.png',
+  'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2' // the app can't start without it, so it has to be there offline too
 ];
+const LIB_HOSTS = ['cdn.jsdelivr.net', 'fonts.googleapis.com', 'fonts.gstatic.com'];
 
 self.addEventListener('install', e=>{
-  e.waitUntil(caches.open(CACHE).then(c=>c.addAll(APP_SHELL).catch(()=>{})));
-  self.skipWaiting();
+  e.waitUntil((async()=>{
+    const c = await caches.open(CACHE);
+    const get = u => c.add(new Request(u, {cache:'reload'})); // from the server, never a stale browser copy
+    await Promise.all(CORE.map(get)); // fails as a whole: a half-downloaded version never goes live
+    await Promise.all(EXTRA.map(u=> get(u).catch(()=>{})));
+    await self.skipWaiting();
+  })());
 });
 self.addEventListener('activate', e=>{
   e.waitUntil((async()=>{
@@ -31,8 +35,8 @@ self.addEventListener('activate', e=>{
       const reqs = await c.keys();
       await Promise.all(reqs.filter(r=>r.url.includes('?v=')).map(r=>c.delete(r)));
     }catch{}
+    await self.clients.claim();
   })());
-  self.clients.claim();
 });
 
 // LRU trim helper for MP3 cache — evicts oldest entries
@@ -66,6 +70,21 @@ function shellKey(req){
   }catch{ return req.url; }
 }
 
+// Answer from the saved copy at once and refresh it in the background for the next start.
+// The network is only waited for when there is no saved copy yet.
+async function savedFirst(e, key, init){
+  const c = await caches.open(CACHE);
+  const hit = await c.match(key);
+  const net = fetch(hit && e.request.mode==='navigate' ? key : e.request, hit ? init : undefined)
+    .then(async r=>{ if(r.ok && !r.redirected) await c.put(key, r.clone()); return r; });
+  if(hit){ e.waitUntil(net.catch(()=>{})); return hit; }
+  try{ return await net; }
+  catch(err){
+    if(e.request.mode==='navigate'){ const app = await c.match('./music.html'); if(app) return app; }
+    throw err;
+  }
+}
+
 self.addEventListener('fetch', e=>{
   const {request} = e;
   if(request.method!=='GET') return;
@@ -96,29 +115,8 @@ self.addEventListener('fetch', e=>{
     }
     return; // other supabase -> network only
   }
+  if(LIB_HOSTS.includes(url.hostname)){ e.respondWith(savedFirst(e, request.url)); return; }
   if(url.origin!==self.location.origin) return;
-  if(request.mode==='navigate'){
-    e.respondWith(fetch(request).then(r=>{ const c=r.clone(); caches.open(CACHE).then(cache=>cache.put(request,c)); return r; }).catch(()=>caches.match(request).then(cached=>cached||caches.match('./music.html'))));
-    return;
-  }
-  if(url.pathname.endsWith('.js')||url.pathname.endsWith('.css')){
-    // stale-while-revalidate with 3s network timeout, keyed WITHOUT query string
-    const key = shellKey(request);
-    e.respondWith((async()=>{
-      const cached = await caches.match(key);
-      const netP = fetch(request).then(r=>{ if(r.ok){ const cp=r.clone(); caches.open(CACHE).then(c=>c.put(key,cp)); } return r; }).catch(()=>null);
-      const timeoutP = new Promise(r=>setTimeout(()=>r(null), 3000));
-      const winner = await Promise.race([netP, timeoutP]);
-      if(winner && winner.ok) return winner;
-      if(cached) return cached;
-      const net = await netP; // still waiting? wait for it
-      if(net && net.ok) return net;
-      return cached || new Response('offline', {status:503});
-    })());
-    return;
-  }
-  e.respondWith(caches.match(shellKey(request)).then(cached=>{
-    if(cached) return cached;
-    return fetch(request).then(r=>{ if(r.ok) caches.open(CACHE).then(c=>c.put(shellKey(request),r.clone())); return r; });
-  }));
+  if(/\/admin(\.html)?$/.test(url.pathname)) return; // always the newest one: it can't do anything offline anyway
+  e.respondWith(savedFirst(e, shellKey(request), {cache:'no-cache'}));
 });

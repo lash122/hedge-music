@@ -34,10 +34,17 @@ let curTrackId = null;
 let isPlaying = false;
 let repeat = false;
 let pendingSheetTrackId = null;
+const rowEls = new Map();     // track id -> its row element (rows are kept and patched, never rebuilt)
+let synced = false;           // true once the server has confirmed what is on screen
 const LIKES_KEY='hedge-likes';
 function getLikes(){ try{ return new Set(JSON.parse(localStorage.getItem(LIKES_KEY)||'[]')); }catch{ return new Set(); } }
 let likes=getLikes();
 function isLiked(id){ return likes.has(id); }
+function paintLike(btn, liked){
+  btn.classList.toggle('liked', liked);
+  btn.querySelector('use')?.setAttribute('href', liked ? '#i-heart-filled' : '#i-heart');
+  btn.setAttribute('aria-label', liked ? 'Unlike' : 'Like');
+}
 function toggleLike(id){
   if(likes.has(id)) likes.delete(id); else likes.add(id);
   try{ localStorage.setItem(LIKES_KEY, JSON.stringify([...likes])); }catch{}
@@ -47,10 +54,7 @@ function toggleLike(id){
   let patched = false;
   document.querySelectorAll(`[data-like="${CSS.escape(String(id))}"]`).forEach(btn=>{
     patched = true;
-    btn.classList.toggle('liked', liked);
-    const use = btn.querySelector('use');
-    if(use) use.setAttribute('href', liked ? '#i-heart-filled' : '#i-heart');
-    btn.setAttribute('aria-label', liked ? 'Unlike' : 'Like');
+    paintLike(btn, liked);
   });
   // Likes tab needs a re-render (row appears/disappears); otherwise skip it
   const isLikesView = isMobile() && document.body.getAttribute('data-mobile-tab')==='likes';
@@ -122,18 +126,19 @@ $('auth-signup')?.addEventListener('click', async()=>{
 // Rendered synchronously when a session exists, then silently revalidated.
 // (Logged-out / unapproved boots never hydrate — gate wipes state instead.)
 const SNAP_KEY='hedge-snap-v1';
+const SNAP_MAX=300; // whole library at free-tier size, so the app opens complete (also offline)
 let firstRenderDone=false;
 let _snapT=0;
 function saveSnapshot(){
-  const now=Date.now();
-  if(now-_snapT<2000 || !tracks.length) return;
-  _snapT=now;
-  try{
-    localStorage.setItem(SNAP_KEY, JSON.stringify({
-      uid: currentUser?.id || null,
-      tracks: tracks.slice(0,50), playlists, playlistTracks, ts: now
-    }));
-  }catch{}
+  clearTimeout(_snapT); // debounced: the last state always gets saved, and never in the middle of a render
+  _snapT=setTimeout(()=>{
+    if(!currentUser || !tracks.length) return;
+    try{
+      localStorage.setItem(SNAP_KEY, JSON.stringify({
+        uid: currentUser.id, tracks: tracks.slice(0,SNAP_MAX), playlists, playlistTracks, ts: Date.now()
+      }));
+    }catch{}
+  }, 1000);
 }
 function restoreSnapshot(){
   try{
@@ -144,7 +149,7 @@ function restoreSnapshot(){
     tracks=s.tracks;
     if(Array.isArray(s.playlists)) playlists=s.playlists;
     if(Array.isArray(s.playlistTracks)) playlistTracks=s.playlistTracks;
-    const tc=$('tracks-count'); if(tc) tc.textContent=tracks.length+'+ tracks';
+    const tc=$('tracks-count'); if(tc) tc.textContent=tracks.length+' tracks';
     renderPlaylists(); renderTracks();
     return true;
   }catch{ return false; }
@@ -155,14 +160,14 @@ const RESUME_KEY='hedge-resume-v1';
 const UI_KEY='hedge-ui-v1';
 let _resumeT=0, _uiT=0;
 function saveResume(force=false){
-  if(!curTrackId || !audio) return;
+  if(!curTrackId || !audio || loadedId!==curTrackId) return; // between songs the position belongs to the old one
   const now=Date.now();
   if(!force && now-_resumeT<5000) return;
   _resumeT=now;
   try{
     localStorage.setItem(RESUME_KEY, JSON.stringify({
       id:curTrackId, pos:audio.currentTime||0,
-      q:(window._playQueue||[]).map(t=>t.id).slice(0,200), ts:now
+      q:(window._playQueue||[]).map(t=>t.id).slice(0,1000), ts:now
     }));
   }catch{}
 }
@@ -190,74 +195,89 @@ async function restorePlaying(){
   isPlaying=false;
   updatePlayerUI(tr);
   patchPlayingRow();
-  try{
-    const url=await getSignedUrl(tr.storage_path);
-    if(url && curTrackId===r.id && !isPlaying){
-      audio.src=url;
-      const at=Math.max(0, r.pos||0);
-      if(at>1){
-        const apply=()=>{ try{ audio.currentTime=Math.min(at, Math.max(0,(audio.duration||at+1)-0.5)); }catch{} };
-        if(audio.readyState>=1) apply();
-        else audio.addEventListener('loadedmetadata', apply, {once:true});
-      }
-    }
-  }catch{}
+  resumeAt={ id:r.id, at:Math.max(0, r.pos||0) };
+  paintProgress(resumeAt.at, tr.duration_sec||0);
   const artist=$('player-artist');
   if(artist) artist.textContent=((tr.artist||tr.extractor||'')+' • tap to resume').trim();
+  const url=await songUrl(tr.storage_path);
+  if(url && curTrackId===r.id && !loadedId && !switching) setSource(r.id, url, resumeAt.at);
 }
+let uiRestored=false;
 function restoreUIState(){
+  if(uiRestored || !tracks.length) return; // once per start, not on every sign-in event
+  uiRestored=true;
   let u=null;
   try{ u=JSON.parse(localStorage.getItem(UI_KEY)||'null'); }catch{}
   if(!u) return;
   try{
     const s=$('search');
     if(s && u.q){ s.value=u.q; searchQ=u.q; updateSearchClear(); renderTracks(); }
-    if(u.y>0) requestAnimationFrame(()=> window.scrollTo(0, u.y));
+    if(u.y>0) requestAnimationFrame(()=> window.scrollTo({top:u.y, behavior:'instant'})); // html scrolls smoothly: without 'instant' the page visibly travels on every start
   }catch{}
 }
+// true / false = the server answered. null = could not ask (offline, timeout).
+// Only a real "no" locks the app. The database rules (RLS) guard the songs either way,
+// so one lost request must never wipe a list that is already on screen.
 async function isApproved(){
-  // fail-CLOSED: any RPC error means "not approved" (locked gate, never open library)
   try{ const { data, error } = await sb.rpc('is_approved'); if(!error) return !!data; }catch{}
-  return false;
+  return null;
 }
-async function initAuth(){
-  const {data:{session}}=await sb.auth.getSession();
-  currentUser=session?.user||null;
+function showGate(title, text, withLogin=false){
+  const el=$('tracks-list'); if(!el) return;
+  ensureTrackDelegation();
+  el.innerHTML=`<div class="empty"><div class="empty-art"><svg><use href="#i-music"/></svg></div><div><strong>${title}</strong></div><small>${text}</small>${withLogin ? '<button id="empty-login-btn" class="btn btn-main">Log in</button>' : ''}</div>`;
+}
+function lockLibrary(reason){
+  queue=[]; playlists=[]; playlistTracks=[]; tracks=[]; synced=false; rowEls.clear(); clearSnapshot();
+  const out = reason==='signed-out';
+  if(out) loadQueue(); // resets the badge, the dot and the pending list
+  const qc=$('queue-count'); if(qc) qc.textContent = out ? '— log in to queue' : 'awaiting approval';
+  const pl=$('playlists-list'); if(pl) pl.innerHTML=`<small style="color:var(--text-tertiary)">${out ? 'Log in to see the shared library' : 'Awaiting approval'}</small>`;
+  if(out) showGate('Members only', 'Log in to browse the shared library.', true);
+  else showGate('Awaiting approval', 'Your account is pending review — you will see your library once approved.');
+}
+// The session this device saved last time — readable at once, without network.
+const AUTH_KEY='sb-'+new URL(SUPABASE_URL).hostname.split('.')[0]+'-auth-token';
+function storedUser(){ try{ return JSON.parse(localStorage.getItem(AUTH_KEY)||'null')?.user || null; }catch{ return null; } }
+
+// Supabase reports SIGNED_IN again every time the app regains focus, and TOKEN_REFRESHED every hour.
+// Only a different user may (re)start the library; anything else leaves the screen alone.
+let sessionUid;       // undefined = not decided yet, null = signed out
+let syncing=null;
+function applySession(event, session){
+  const user = session?.user || (event==='SIGNED_OUT' ? null : storedUser()); // offline with an expired token is still this user
+  const uid = user?.id || null;
+  currentUser = user;
+  if(uid === sessionUid){ if(uid && !synced) syncLibrary(); return; }
+  sessionUid = uid;
+  synced = false;
   renderAuth();
-  if(currentUser){
-    const approved = await isApproved();
-    if(!approved){
-      queue=[]; playlists=[]; playlistTracks=[]; tracks=[];
-      clearSnapshot();
-      $('tracks-list').innerHTML=`<div class="empty"><div class="empty-art"><svg><use href="#i-music"/></svg></div><div><strong>Awaiting approval</strong></div><small>Your account is pending review — you will see your library once approved.</small></div>`;
-      const qc=$('queue-count'); if(qc) qc.textContent='awaiting approval';
-      const pl=$('playlists-list'); if(pl) pl.innerHTML='<small style="color:var(--text-tertiary)">Awaiting approval</small>';
-      toast('Awaiting admin approval');
+  if(!uid){ lockLibrary('signed-out'); return; }
+  if(restoreSnapshot()){ restoreUIState(); restorePlaying(); } // painted before any network request
+  else if(!document.querySelector('#tracks-list .skeleton')) showSkeleton();
+  syncLibrary();
+}
+// Everything is requested at once; the answers are merged into what is already on screen.
+async function syncLibrary(){
+  const uid = sessionUid;
+  if(!uid || syncing===uid) return;
+  syncing = uid;
+  try{
+    const [ok, loaded] = await Promise.all([isApproved(), loadTracks(true), loadPlaylists(), loadQueue()]);
+    if(uid !== sessionUid) return;
+    if(ok===false){ lockLibrary('pending'); toast('Awaiting admin approval'); return; }
+    if(!loaded || (ok===null && !tracks.length)){ // retried on reconnect and on the next return to the app
+      if(!tracks.length) showGate('Could not load tracks', 'Check your connection and try refreshing.');
       return;
     }
-    restoreSnapshot(); // instant paint from last session, then silent revalidate below
-    await Promise.all([loadQueue(), loadPlaylists(), loadTracks()]);
+    synced = true;
+    renderPlaylists(); renderTracks();
+    restoreUIState(); restorePlaying();
     loadPopular(); // fire-and-forget: fills play badges on rows
-    restoreUIState();
-    restorePlaying();
-  }
-  else { queue=[]; playlists=[]; playlistTracks=[]; tracks=[]; clearSnapshot(); const qc=$('queue-count'); if(qc) qc.textContent='— log in to queue'; const pl=$('playlists-list'); if(pl) pl.innerHTML='<small style="color:var(--text-tertiary)">Log in to see the shared library</small>'; $('tracks-list').innerHTML=`<div class="empty"><div class="empty-art"><svg><use href="#i-music"/></svg></div><div><strong>Members only</strong></div><small>Log in to browse the shared library.</small><button id="gate-login-btn" class="btn btn-main">Log in</button></div>`; setTimeout(()=>{ const b=$('gate-login-btn'); if(b) b.addEventListener('click', ()=> showAuth('login')); },0); }
+    warmUrls(filteredTracks());
+  } finally { if(syncing===uid) syncing=null; }
 }
-sb.auth.onAuthStateChange(async (_event, session)=>{
-  currentUser=session?.user||null;
-  renderAuth();
-  if(currentUser){
-    const approved = await isApproved();
-    if(!approved){
-      queue=[]; playlists=[]; playlistTracks=[]; tracks=[];
-      $('tracks-list').innerHTML=`<div class="empty"><div class="empty-art"><svg><use href="#i-music"/></svg></div><div><strong>Awaiting approval</strong></div><small>Admin will approve your account soon.</small></div>`;
-      toast('Awaiting admin approval');
-      return;
-    }
-    sessionStorage.removeItem('login-redirect'); restoreSnapshot(); await Promise.all([loadQueue(), loadPlaylists(), loadTracks()]); loadPopular(); restoreUIState(); restorePlaying();
-  } else { queue=[]; playlists=[]; playlistTracks=[]; tracks=[]; clearSnapshot(); renderPlaylists(); renderTracks(); }
-});
-initAuth();
+sb.auth.onAuthStateChange((event, session)=>{ setTimeout(()=> applySession(event, session), 0); });
 
 // --- Helpers ---
 function publicUrl(storagePath){
@@ -278,6 +298,38 @@ async function getSignedUrl(storagePath, force=false){
   }catch{}
   // fallback to publicUrl for legacy public bucket during migration
   return publicUrl(storagePath);
+}
+// Get links ahead of time, so a tap (or the next song) starts without waiting for the server.
+async function warmUrls(list){
+  const old = p => { const h=urlCache.get(p); return !h || Date.now()-h.ts > 50*60*1000; };
+  const paths=[...new Set(list.map(t=>t?.storage_path).filter(p=>p && old(p) && !downloaded.has(dlKey(p))))].slice(0,100);
+  if(!paths.length) return;
+  const ts=Date.now();
+  try{
+    const { data } = await sb.storage.from('tracks').createSignedUrls(paths, 3600);
+    (data||[]).forEach(d=>{ if(d.signedUrl && !d.error) urlCache.set(d.path, {url:d.signedUrl, ts}); });
+  }catch{}
+}
+// Songs saved with the offline button (the service worker stores them) play straight from the device.
+const TRACK_CACHE='tracks-v1';
+let downloaded=new Set();
+let downloadsReady=Promise.resolve();
+function dlKey(path){ return `${SUPABASE_URL}/storage/v1/object/sign/tracks/${path.split('/').map(encodeURIComponent).join('/')}`; }
+async function refreshDownloads(){
+  try{ downloaded=new Set((await (await caches.open(TRACK_CACHE)).keys()).map(r=>r.url)); }catch{}
+  syncCacheBtn();
+}
+function syncCacheBtn(){
+  const p=curTrackId && tracks.find(t=>t.id===curTrackId)?.storage_path;
+  $('cache-btn')?.classList.toggle('active', !!p && downloaded.has(dlKey(p)));
+}
+async function songUrl(path){
+  await downloadsReady;
+  if(downloaded.has(dlKey(path))){
+    try{ const hit=await (await caches.open(TRACK_CACHE)).match(dlKey(path)); if(hit) return URL.createObjectURL(await hit.blob()); }catch{}
+  }
+  if(navigator.onLine===false) return '';
+  return Promise.race([getSignedUrl(path), new Promise(r=>setTimeout(()=>r(''), 8000))]); // connected but no internet: give up after 8s instead of spinning
 }
 function fmtTime(s){ if(!isFinite(s) || s==null) return '--:--'; const m=Math.floor(s/60), sec=Math.floor(s%60); return m+':'+String(sec).padStart(2,'0'); }
 function requireAuth(){
@@ -323,7 +375,15 @@ document.addEventListener('visibilitychange', ()=>{ if(document.visibilityState=
 
 // --- Mobile Tabs ---
 const MOBILE_TABS=['library','playlists','likes'];
+const tabScroll={}; // each tab keeps its own scroll position
+function topRow(){ // the first song visible below the sticky header
+  const line=document.querySelector('.list-head')?.getBoundingClientRect().bottom||0;
+  for(const r of document.querySelectorAll('.track[data-id]')){ const b=r.getBoundingClientRect(); if(b.bottom>line+1) return { id:r.dataset.id, top:b.top }; }
+  return null;
+}
 function setMobileTab(tab){
+  const prev=document.body.getAttribute('data-mobile-tab');
+  if(prev && prev!==tab) tabScroll[prev]={ y:window.scrollY, row:topRow() };
   document.body.setAttribute('data-mobile-tab', tab);
   document.querySelectorAll('.bottom-tabs .tab').forEach(b=>{
     const active=b.dataset.tab===tab;
@@ -334,6 +394,11 @@ function setMobileTab(tab){
   if(location.hash!=='#'+tab) history.replaceState(null,'','#'+tab);
   updateListHead();
   renderTracks();
+  if(prev && prev!==tab){
+    const s=tabScroll[tab], row=s?.row && rowEls.get(s.row.id);
+    window.scrollTo({top:s?.y||0, behavior:'instant'});
+    if(row?.isConnected) window.scrollBy({top:row.getBoundingClientRect().top - s.row.top, behavior:'instant'});
+  }
 }
 function initTabs(){
   const tabs=document.querySelectorAll('.bottom-tabs .tab');
@@ -536,101 +601,94 @@ async function loadQueue(){
 }
 
 // --- Tracks ---
-const TRACK_PAGE = 50;
+const TRACK_PAGE = 1000; // the whole library in one small request: likes, shuffle and playlists always see every song
 let tracksPage = 0;
 let tracksAllLoaded = false;
 let tracksLoading = false;
 let tracksEpoch = 0; // bumps on every loadTracks call; in-flight stale responses are discarded
+const byNewest = (a,b)=> a.created_at<b.created_at ? 1 : a.created_at>b.created_at ? -1 : a.id<b.id ? 1 : -1;
 function showSkeleton(){
   const el=$('tracks-list'); if(!el) return;
   el.innerHTML = Array(3).fill(0).map(()=> `<div class="track skeleton" style="pointer-events:none"><div style="width:52px;height:52px;border-radius:8px;background:var(--surface-hover)"></div><div style="flex:1;display:flex;flex-direction:column;gap:8px"><div style="height:12px;width:60%;background:var(--surface-hover);border-radius:6px"></div><div style="height:10px;width:40%;background:var(--surface-hover);border-radius:6px"></div></div></div>`).join('');
 }
+let sentinelIO=null;
 function trackSentinel(){
+  const list=$('tracks-list'); if(!list) return;
   let el=$('track-sentinel');
-  if(!el){
-    el=document.createElement('div');
-    el.id='track-sentinel';
-    el.style.height='1px';
-    const list=$('tracks-list'); if(list) list.appendChild(el);
-    new IntersectionObserver((entries)=>{
-      entries.forEach(en=>{ if(en.isIntersecting && !tracksAllLoaded && !tracksLoading && currentUser) loadTracks(false); });
-    }).observe(el);
-  }
+  if(!el){ el=document.createElement('div'); el.id='track-sentinel'; el.style.height='1px'; }
+  if(list.lastChild!==el) list.appendChild(el);
+  sentinelIO = sentinelIO || new IntersectionObserver(entries=>{
+    if(entries.some(en=>en.isIntersecting) && !tracksAllLoaded && !tracksLoading && currentUser) loadTracks(false);
+  });
+  // re-arm: a sentinel that stays on screen would otherwise never report again and paging would stall
+  sentinelIO.disconnect();
+  if(!tracksAllLoaded) sentinelIO.observe(el);
 }
-async function loadTracks(reset=true, opts={}){
-  if(!reset && (tracksLoading || tracksAllLoaded)) return; // page fetch: skip while one is in flight — observer retries
+// reset=true refreshes from the top, reset=false fetches the next page. Returns false if the server could not be reached.
+async function loadTracks(reset=true){
+  if(!currentUser) return false;
+  if(!reset && (tracksLoading || tracksAllLoaded)) return true;
   const epoch = ++tracksEpoch;   // this call supersedes any in-flight response (reset beats stale page)
   tracksLoading=true;
-  const silent = !!opts.silent;
-  // Smooth refresh: keep old rows on screen while revalidating.
-  // Only show skeleton on true first load (empty list). Refresh just spins the button.
-  if(reset){ tracksPage=0; tracksAllLoaded=false; if(!tracks.length && !silent) showSkeleton(); }
   try{
-  const start = tracksPage*TRACK_PAGE;
-  const { data, error } = await sb.from('tracks')
-    .select('id,original_url,extractor,extractor_id,title,artist,thumbnail_url,storage_path,duration_sec,file_size,created_at')
-    .order('created_at', {ascending:false})
-    .order('id', {ascending:false})         // stable tiebreaker — same row can't land on 2 pages
-    .range(start, start+TRACK_PAGE-1);
-  if(epoch !== tracksEpoch) return;         // a newer load/reset started — discard this stale response
-  if(error){
-    console.warn('tracks load', error.message);
-    if(error.message.includes('does not exist')) $('tracks-list').innerHTML = '<div class="empty"><div class="empty-art"><svg><use href="#i-music"/></svg></div><div><strong>Setup required</strong></div><small>Run <code>supabase-setup.sql</code> in Supabase SQL Editor, then queue a URL.</small></div>';
-    else $('tracks-list').innerHTML = '<div class="empty"><div class="empty-art"><svg><use href="#i-music"/></svg></div><div><strong>Could not load tracks</strong></div><small>Check your connection and try refreshing.</small></div>';
-    return;
-  }
-  if(!data || !data.length) tracksAllLoaded=true;
-  if(reset){
-    // skip re-render when nothing changed — refresh feels instant, no flicker
-    const prevSig = tracks.length ? tracks.map(t=>t.id).join(',') : null;
-    const nextSig = (data||[]).map(t=>t.id).join(',');
-    tracks = data||[];
-    if(prevSig === nextSig && !opts.forceRender){
-      const tc0=$('tracks-count'); if(tc0) tc0.textContent = tracks.length+' tracks';
-      return;
+    const start = reset ? 0 : tracksPage*TRACK_PAGE;
+    const { data, error } = await sb.from('tracks')
+      .select('id,original_url,extractor,extractor_id,title,artist,thumbnail_url,storage_path,duration_sec,file_size,created_at')
+      .order('created_at', {ascending:false})
+      .order('id', {ascending:false})         // stable tiebreaker — same row can't land on 2 pages
+      .range(start, start+TRACK_PAGE-1);
+    if(epoch !== tracksEpoch) return true;    // a newer load started — discard this stale response
+    if(error){
+      console.warn('tracks load', error.message);
+      if(error.message.includes('does not exist')) showGate('Setup required', 'Run <code>supabase-setup.sql</code> in Supabase SQL Editor, then queue a URL.');
+      return false;                           // songs already on screen stay there
     }
-  }
-  else{
-    const known = new Set(tracks.map(t=>t.id));
-    tracks = [...tracks, ...(data||[]).filter(t=>!known.has(t.id))]; // deduped merge — no repeats on races/edge ties
-  }
-  tracksPage++;
-  const tc=$('tracks-count'); if(tc) tc.textContent = tracks.length+' tracks';
-  // members-only gate: enforce login + approval
-  if(!currentUser){
-    const el=$('tracks-list'); if(el) el.innerHTML=`<div class="empty"><div class="empty-art"><svg><use href="#i-music"/></svg></div><div><strong>Members only</strong></div><small>Log in to browse the shared library.</small><button id="empty-login-btn" class="btn btn-main">Log in</button></div>`;
-    setTimeout(()=>{ const b=$('empty-login-btn'); if(b) b.addEventListener('click', ()=> showAuth('login')); },0);
-    return;
-  }
-  // check approval async — if not approved, loadTracks already gated in initAuth, but handle direct call
-  sb.rpc('is_approved').then(({data})=>{ if(!data){ const el=$('tracks-list'); if(el) el.innerHTML=`<div class="empty"><div class="empty-art"><svg><use href="#i-music"/></svg></div><div><strong>Awaiting approval</strong></div><small>Admin will approve your account soon.</small></div>`; } }).catch(()=>{});
-  renderTracks();
-  }finally{ tracksLoading=false; }
+    const rows = data||[];
+    const full = rows.length===TRACK_PAGE;
+    const ids = new Set(rows.map(t=>t.id));
+    if(reset){
+      if(!rows.length && synced && await isApproved()===false){ lockLibrary('pending'); return true; } // access was withdrawn
+      const last = rows[rows.length-1];
+      const tail = full ? tracks.filter(t=>!ids.has(t.id) && t.created_at < last.created_at) : []; // later pages stay loaded
+      tracks = [...rows, ...tail];
+      tracksPage = tail.length ? Math.max(1, tracksPage) : 1;
+    } else {
+      tracks = [...tracks.filter(t=>!ids.has(t.id)), ...rows].sort(byNewest);
+      tracksPage++;
+    }
+    tracksAllLoaded = !full;
+    const tc=$('tracks-count'); if(tc) tc.textContent = tracks.length+' tracks';
+    renderTracks();
+    return true;
+  } finally { if(epoch===tracksEpoch) tracksLoading=false; }
 }
 
 // Pagination guard: playlist may reference tracks beyond loaded pages — fetch missing by id
 const _fetchedPlaylistIds = new Set();
 async function ensurePlaylistTracksLoaded(ids){
   if(!ids?.length) return;
-  const missing = ids.filter(id => !tracks.some(t=>t.id===id) && !_fetchedPlaylistIds.has(id));
+  const have = new Set(tracks.map(t=>t.id));
+  const missing = ids.filter(id => !have.has(id) && !_fetchedPlaylistIds.has(id)).slice(0,100); // the re-render below asks for the next 100
   if(!missing.length) return;
   missing.forEach(id=>_fetchedPlaylistIds.add(id));
   try{
     const { data } = await sb.from('tracks')
       .select('id,original_url,extractor,extractor_id,title,artist,thumbnail_url,storage_path,duration_sec,file_size,created_at')
-      .in('id', missing.slice(0,100));
+      .in('id', missing);
     if(data?.length){
-      tracks = [...tracks, ...data];
+      const known = new Set(tracks.map(t=>t.id));
+      tracks = [...tracks, ...data.filter(t=>!known.has(t.id))].sort(byNewest); // keeps "All tracks" in order
       renderTracks();
     }
   }catch(e){ console.warn('playlist fetch', e.message); }
 }
 
-function filteredTracks(){
+function filteredTracks(withSearch=true){
   let t = tracks;
   // mobile Likes tab: only liked songs
   if(isMobile() && document.body.getAttribute('data-mobile-tab')==='likes'){
     t = t.filter(x=>likes.has(x.id));
+    if(!tracksAllLoaded) ensurePlaylistTracksLoaded([...likes]);
   }
   if(activePlaylistId){
     const ids = new Set(playlistTracks.filter(pt=>pt.playlist_id===activePlaylistId).map(pt=>pt.track_id));
@@ -640,7 +698,7 @@ function filteredTracks(){
     ensurePlaylistTracksLoaded([...ids]); // pagination guard: fetch any tracks not yet paged in
   }
   if(filter!=='all') t = t.filter(x=>(x.extractor||'').toLowerCase()===filter);
-  if(searchQ) {
+  if(searchQ && withSearch) {
     const q=searchQ.toLowerCase();
     t = t.filter(x=> (x.title||'').toLowerCase().includes(q) || (x.artist||'').toLowerCase().includes(q) || (x.extractor||'').toLowerCase().includes(q));
   }
@@ -671,17 +729,28 @@ $('sort-popular-btn')?.addEventListener('click', async()=>{
   toast(popularSort ? 'Sorted by plays' : 'Newest first');
 });
 
+// Deleting shows at once and the server follows; the list comes back if the server says no.
+let plEdits=0, plSending=0;
+async function plDelete(show, request){
+  const was=[playlists, playlistTracks];
+  plEdits++; plSending++; show(); renderPlaylists(); renderTracks();
+  const { error } = await request;
+  plSending--;
+  if(error){ [playlists, playlistTracks]=was; renderPlaylists(); renderTracks(); }
+  loadPlaylists();
+  return error;
+}
 async function removeFromPlaylist(pid, tid){
   if(!pid || !tid) return;
   if(!requireAuth()) return;
-  const { error } = await sb.from('playlist_tracks').delete().eq('playlist_id', pid).eq('track_id', tid);
+  const error = await plDelete(()=>{ playlistTracks=playlistTracks.filter(pt=>pt.playlist_id!==pid || pt.track_id!==tid); },
+    sb.from('playlist_tracks').delete().eq('playlist_id', pid).eq('track_id', tid));
   if(error){
     if(error.message.includes('policy') || error.message.includes('permission')) toast('Not allowed — not owner');
     else toast.error('Remove failed: '+error.message);
     return;
   }
   toast('Removed from playlist');
-  await loadPlaylists();
 }
 function clearAllFilters(){
   const s=$('search'); if(s) s.value='';
@@ -691,14 +760,49 @@ function clearAllFilters(){
   if(all){all.classList.add('active'); all.setAttribute('aria-selected','true')}
   updateListHead(); renderPlaylists(); renderTracks(); updateSearchClear();
 }
+// List rows are ~50px wide: YouTube's small cover is plenty (the stored link is the full-size one).
+function rowThumb(url){ return url.replace(/^(https:\/\/i\d?\.ytimg\.com\/vi(?:_webp)?\/[^/]+\/)(?:maxresdefault|sddefault|hqdefault|hq720)(\.\w+)(?:\?.*)?$/, '$1mqdefault$2'); }
+function rowMeta(tr){
+  const plays = popularCache?.get(tr.id) || 0;
+  return [esc(tr.artist || tr.extractor || ''), plays ? `${plays} plays` : '', tr.duration_sec ? fmtTime(tr.duration_sec) : '--:--'].filter(Boolean).join('<span class="sep">·</span>');
+}
+function makeRow(tr){
+  const t=document.createElement('template');
+  const art = (tr.thumbnail_url && isValidThumb(tr.thumbnail_url)) ? `<img src="${esc(rowThumb(tr.thumbnail_url))}" data-full="${esc(tr.thumbnail_url)}" loading="lazy" decoding="async" width="52" height="52" alt="">` : `<div class="t-ph"><svg><use href="#i-music"/></svg></div>`;
+  t.innerHTML=`<div class="track" data-id="${esc(tr.id)}">
+      ${art}
+      <div style="min-width:0;flex:1">
+        <div style="display:flex;align-items:center;gap:6px;min-width:0"><div class="t-title" style="flex:1">${esc(tr.title)}</div><div class="t-eq" aria-hidden="true"><span></span><span></span><span></span></div></div>
+        <div class="t-sub"></div>
+      </div>
+      <div class="t-actions">
+        <button class="mini play-mini" data-play="${esc(tr.id)}" aria-label="Play"><svg width="12" height="12" class="i-play-icon"><use href="#i-play"/></svg><svg width="12" height="12" class="i-pause-icon"><use href="#i-pause"/></svg></button>
+        <button class="like-btn" data-like="${esc(tr.id)}" aria-label="Like"><svg><use href="#i-heart"/></svg></button>
+        <button class="track-more" data-more="${esc(tr.id)}" aria-label="More actions"><svg><use href="#i-dots"/></svg></button>
+      </div>
+      <div class="t-progress" aria-hidden="true"><div class="t-progress-bar" data-bar="${esc(tr.id)}"></div></div>
+    </div>`;
+  return t.content.firstElementChild;
+}
+// Returns the row for a track, creating it once and afterwards only touching what changed.
+function rowFor(tr){
+  const base = tr.title+'\n'+(tr.thumbnail_url||'');
+  let row = rowEls.get(tr.id);
+  if(!row || row._base!==base){ row?.remove(); row=makeRow(tr); row._base=base; rowEls.set(tr.id, row); }
+  const meta = rowMeta(tr);
+  if(row._meta!==meta){ row._meta=meta; row.querySelector('.t-sub').innerHTML=meta; }
+  const like = row.querySelector('.like-btn');
+  if(like.classList.contains('liked')!==isLiked(tr.id)) paintLike(like, isLiked(tr.id));
+  return row;
+}
 function renderTracks(){
-  const list = filteredTracks();
   const el=$('tracks-list');
   if(!el) return;
   ensureTrackDelegation();
+  if(!tracks.length && !synced) return; // nothing known yet: keep the skeleton (or the login notice) instead of flashing "No tracks yet"
+  const list = filteredTracks();
   firstRenderDone=true;
   saveSnapshot();
-  const keepSentinel = el.querySelector('#track-sentinel'); // preserve observer node across innerHTML
   if(!list.length){
     const isLikesView = isMobile() && document.body.getAttribute('data-mobile-tab')==='likes';
     const isFiltered = isLikesView || activePlaylistId || filter!=='all' || searchQ;
@@ -713,33 +817,17 @@ function renderTracks(){
     }
     return;
   }
-  el.innerHTML = list.map(tr=>{
-    const isCur = tr.id===curTrackId;
-    const playingClass = isCur ? 'playing' + (isPlaying ? ' is-playing' : '') : '';
-    const art = (tr.thumbnail_url && isValidThumb(tr.thumbnail_url)) ? `<img src="${esc(tr.thumbnail_url)}" loading="lazy" decoding="async" width="52" height="52" alt="">` : `<div class="t-ph"><svg><use href="#i-music"/></svg></div>`;
-    const dur = tr.duration_sec ? fmtTime(tr.duration_sec) : '--:--';
-    const plays = popularCache?.get(tr.id) || 0;
-    const playBadge = plays ? `${plays} plays` : '';
-    const artistLine = tr.artist || tr.extractor || '';
-    const meta = [esc(artistLine), playBadge ? esc(playBadge) : '', esc(dur)].filter(Boolean).join('<span class="sep">·</span>');
-    const progress = isCur && isFinite(audio.duration) && audio.duration ? Math.round(audio.currentTime/audio.duration*100) : 0;
-    const liked=isLiked(tr.id);
-    return `<div class="track ${playingClass}" data-id="${esc(tr.id)}">
-      ${art}
-      <div style="min-width:0;flex:1">
-        <div style="display:flex;align-items:center;gap:6px;min-width:0"><div class="t-title" style="flex:1">${esc(tr.title)}</div><div class="t-eq" aria-hidden="true"><span></span><span></span><span></span></div></div>
-        <div class="t-sub">${meta}</div>
-      </div>
-      <div class="t-actions">
-        <button class="mini play-mini ${isCur && isPlaying?'playing':''}" data-play="${esc(tr.id)}" aria-label="${isCur && isPlaying ? 'Pause' : 'Play'}"><svg width="12" height="12" class="i-play-icon"><use href="#i-play"/></svg><svg width="12" height="12" class="i-pause-icon"><use href="#i-pause"/></svg></button>
-        <button class="like-btn ${liked?'liked':''}" data-like="${esc(tr.id)}" aria-label="${liked ? 'Unlike' : 'Like'}"><svg><use href="${liked ? '#i-heart-filled' : '#i-heart'}"/></svg></button>
-        <button class="track-more" data-more="${esc(tr.id)}" aria-label="More actions"><svg><use href="#i-dots"/></svg></button>
-      </div>
-      <div class="t-progress" aria-hidden="true"><div class="t-progress-bar" data-bar="${esc(tr.id)}" style="width:${progress}%"></div></div>
-    </div>`;
-  }).join('');
-  if(keepSentinel) el.appendChild(keepSentinel); // re-attach before rows' end so observer keeps working
-  else trackSentinel(); // first render creates it
+  // Reuse the rows that are already there: covers don't reload, nothing flickers, the scroll position holds.
+  const rows = list.map(rowFor);
+  const keep = new Set(rows);
+  [...el.childNodes].forEach(n=>{ if(!keep.has(n) && n.id!=='track-sentinel') n.remove(); });
+  let at = el.firstChild;
+  for(const row of rows){
+    if(row===at) at=at.nextSibling;
+    else el.insertBefore(row, at);
+  }
+  trackSentinel();
+  patchPlayingRow();
 }
 
 // Single delegated click handler — attaching ~200 listeners per render was the main jank source
@@ -747,6 +835,7 @@ function ensureTrackDelegation(){
   const el=$('tracks-list');
   if(!el || el._delegated) return;
   el._delegated = true;
+  el.addEventListener('error', e=>{ const i=e.target, full=i.dataset?.full; if(full && i.src!==full){ delete i.dataset.full; i.src=full; } }, true); // no small cover? use the original
   el.addEventListener('click', e=>{
     const likeBtn = e.target.closest('[data-like]');
     if(likeBtn){ e.stopPropagation(); toggleLike(likeBtn.getAttribute('data-like')); return; }
@@ -757,7 +846,7 @@ function ensureTrackDelegation(){
       e.stopPropagation();
       vibrate(8);
       const id=playBtn.getAttribute('data-play');
-      if(id===curTrackId && isPlaying){ audio.pause(); } else { playTrack(id); }
+      if(id===curTrackId) togglePlay(); else playTrack(id); // same song: pause / continue, never restart
       return;
     }
     const clearBtn = e.target.closest('#clear-filters-btn');
@@ -794,9 +883,8 @@ function openTrackSheet(trackId){
   if(playlists.length){
     plWrap.innerHTML = removeHtml + playlists.map(p=> `<button class="as-pl-btn" data-pid="${esc(p.id)}">${esc(p.name)}</button>`).join('');
     const rmBtn = plWrap.querySelector('#as-remove');
-    if(rmBtn) rmBtn.addEventListener('click', async()=>{
-      await removeFromPlaylist(activePlaylistId, pendingSheetTrackId);
-      closeTrackSheet();
+    if(rmBtn) rmBtn.addEventListener('click', ()=>{
+      const tid=pendingSheetTrackId; closeTrackSheet(); removeFromPlaylist(activePlaylistId, tid);
     });
     plWrap.querySelectorAll('.as-pl-btn').forEach(b=>{
       b.addEventListener('click', async()=>{
@@ -807,9 +895,8 @@ function openTrackSheet(trackId){
   } else {
     plWrap.innerHTML= removeHtml + '<small style="color:var(--text-tertiary)">No playlists — create one first</small>';
     const rmBtn = plWrap.querySelector('#as-remove');
-    if(rmBtn) rmBtn.addEventListener('click', async()=>{
-      await removeFromPlaylist(activePlaylistId, pendingSheetTrackId);
-      closeTrackSheet();
+    if(rmBtn) rmBtn.addEventListener('click', ()=>{
+      const tid=pendingSheetTrackId; closeTrackSheet(); removeFromPlaylist(activePlaylistId, tid);
     });
   }
   sheet.classList.add('open'); sheet.setAttribute('aria-hidden','false');
@@ -826,12 +913,19 @@ $('track-overlay')?.addEventListener('click', closeTrackSheet);
 $('as-close')?.addEventListener('click', closeTrackSheet);
 $('as-play')?.addEventListener('click', ()=>{ if(pendingSheetTrackId) playTrack(pendingSheetTrackId); closeTrackSheet(); });
 $('as-next')?.addEventListener('click', ()=>{
-  if(!pendingSheetTrackId) return;
-  const q=window._playQueue||filteredTracks();
-  const idx=q.findIndex(t=>t.id===curTrackId);
   const tr=tracks.find(t=>t.id===pendingSheetTrackId);
-  if(tr && idx>=0){ q.splice(idx+1,0,tr); window._playQueue=q; toast('Will play next'); if(upnextSheet?.classList.contains('open')) renderUpNext(); }
-  else if(tr) playTrack(tr.id);
+  if(!tr) return;
+  const q=window._playQueue||[];
+  if(!curTrackId || !q.length) playTrack(tr.id);
+  else if(tr.id===curTrackId) toast('Already playing');
+  else {
+    const dup=q.findIndex(t=>t.id===tr.id); // move it, don't play it twice
+    if(dup>=0){ q.splice(dup,1); if(dup<queuePos) queuePos--; }
+    q.splice(queuePos+1,0,tr);
+    warmUrls([tr]);
+    toast('Will play next');
+    if(upnextSheet?.classList.contains('open')) renderUpNext();
+  }
   closeTrackSheet();
 });
 // swipe down to dismiss track sheet (hardened: cancel/multi-touch can never latch a stuck transform)
@@ -858,12 +952,15 @@ $('as-next')?.addEventListener('click', ()=>{
 // --- Playlists ---
 async function loadPlaylists(){
   if(!currentUser){ playlists=[]; playlistTracks=[]; renderPlaylists(); renderTracks(); return; }
-  const { data, error } = await sb.from('playlists').select('*').order('created_at');
+  const at=plEdits;
+  const [{ data, error }, { data: pts, error:e2 }] = await Promise.all([
+    sb.from('playlists').select('*').order('created_at'),
+    sb.from('playlist_tracks').select('*').order('position')
+  ]);
+  if(at!==plEdits || plSending) return; // asked before something was deleted here: that delete loads the list again itself
   if(error){ console.warn('playlists', error.message); return; }
   playlists=data||[];
-  const { data: pts, error:e2 } = await sb.from('playlist_tracks').select('*').order('position');
-  if(e2) console.warn(e2.message);
-  playlistTracks = pts||[];
+  if(e2) console.warn(e2.message); else playlistTracks = pts||[];
   renderPlaylists();
   renderTracks();
 }
@@ -874,7 +971,7 @@ function selectPlaylist(id){
   const titleEl=$('list-title'); if(titleEl) titleEl.textContent = activePlaylistId ? (playlists.find(p=>p.id===activePlaylistId)?.name || 'Playlist') : 'All tracks';
   updateListHead();
   renderPlaylists(); renderTracks();
-  if(isMobile()) setMobileTab('library');
+  if(isMobile()){ delete tabScroll.library; setMobileTab('library'); }
   if(activePlaylistId) setTimeout(()=> document.querySelector('.main')?.scrollIntoView({behavior:'smooth', block:'start'}), 100);
 }
 function renderPlaylists(){
@@ -915,9 +1012,11 @@ function renderPlaylists(){
     e.stopPropagation();
     const id=b.dataset.id;
     if(!confirm('Delete playlist?')) return;
-    await sb.from('playlists').delete().eq('id', id);
-    if(activePlaylistId===id){ activePlaylistId=null; const t=$('list-title'); if(t) t.textContent='All tracks'; updateListHead(); }
-    await loadPlaylists();
+    const error = await plDelete(()=>{
+      playlists=playlists.filter(p=>p.id!==id); playlistTracks=playlistTracks.filter(pt=>pt.playlist_id!==id);
+      if(activePlaylistId===id){ activePlaylistId=null; const t=$('list-title'); if(t) t.textContent='All tracks'; updateListHead(); }
+    }, sb.from('playlists').delete().eq('id', id));
+    if(error) toast.error('Delete failed: '+error.message);
   }));
   updateListHead();
 }
@@ -969,41 +1068,76 @@ async function addToPlaylist(pid, tid){
 // --- Player ---
 const audio = $('player');
 const psAudio = audio; // single element
+// Only picking a song from a list builds a new queue. Next, previous, auto-advance, shuffle and
+// Up Next move inside the existing one — rebuilding it there is what undid shuffle and "Play next".
 function buildQueueFromCurrent(startId){
   const list = filteredTracks();
-  const idx = list.findIndex(t=>t.id===startId);
-  queuePos = idx>=0? idx:0;
+  if(searchQ){ // after the search results, carry on with the rest of the view
+    const have = new Set(list.map(t=>t.id));
+    list.push(...filteredTracks(false).filter(t=>!have.has(t.id)));
+  }
   window._playQueue = list;
+  queuePos = Math.max(0, list.findIndex(t=>t.id===startId));
 }
-async function playTrack(id){
-  const tr = tracks.find(t=>t.id===id);
+let playToken=0;      // the newest tap wins: a slow answer for an earlier song can't replace it
+let loadedId=null;    // song whose file is in the <audio> element
+let switching=false;  // a new song is chosen, its sound has not started yet
+let resumeAt=null;    // {id, at} from the last visit
+let blobUrl='';
+function setBusy(on){ ['play-btn','ps-play'].forEach(id=> $(id)?.classList.toggle('loading', on)); }
+function stopped(){ switching=false; isPlaying=false; setBusy(false); syncPlayButtons(); patchPlayingRow(); }
+function setSource(id, url, at=0){
+  const old=blobUrl;
+  blobUrl = url.startsWith('blob:') ? url : '';
+  loadedId = id; lastPos = 0;
+  audio.src = url;
+  if(old) URL.revokeObjectURL(old);
+  if(at>1) audio.addEventListener('loadedmetadata', ()=>{ if(loadedId===id) try{ audio.currentTime=Math.min(at, Math.max(0,(audio.duration||at+1)-0.5)); }catch{} }, {once:true});
+}
+function startAudio(token){
+  audio.play().catch(e=>{
+    if(token!==playToken || e?.name==='AbortError' || e?.name==='NotSupportedError') return; // replaced by a newer song, or a load error (handled by the 'error' event)
+    console.warn(e); stopped(); toast.error('Playback failed');
+  });
+}
+function noSoundReason(){ return navigator.onLine===false ? 'Offline — this song is not downloaded' : 'No connection — tap play to try again'; }
+async function playTrack(id, {keepQueue=false, at=0}={}){
+  const tr = tracks.find(t=>t.id===id) || (window._playQueue||[]).find(t=>t.id===id);
   if(!tr) return;
   if(!tr.storage_path){ toast('File missing — re-ingest'); return; }
   if(!currentUser){ showAuth('login'); toast('Log in to play tracks'); return; }
-  curTrackId=id;
-  buildQueueFromCurrent(id);
-  const url = await getSignedUrl(tr.storage_path);
-  if(!url){ toast('File missing'); return; }
-  audio.src = url;
-  audio.play().catch(e=>{ toast.error('Playback failed'); console.warn(e); isPlaying=false; syncPlayButtons(); });
-  isPlaying=true;
-  updatePlayerUI(tr);
-  patchPlayingRow(); // was renderTracks(): full rebuild killed scroll + caused flicker on every play
+  const token = ++playToken;
+  curTrackId = id;
+  if(!keepQueue) buildQueueFromCurrent(id);
+  else { const q=window._playQueue||[]; if(q[queuePos]?.id!==id) queuePos=Math.max(0, q.findIndex(t=>t.id===id)); }
+  // react to the tap right away, the sound follows
+  switching = true; isPlaying = true; setBusy(true);
+  updatePlayerUI(tr); patchPlayingRow(); paintProgress(at, tr.duration_sec||0);
+  const ready = urlCache.get(tr.storage_path);
+  if(!(ready && Date.now()-ready.ts < 55*60*1000) && !audio.paused) audio.pause(); // old song must not play under the new title
+  const url = await songUrl(tr.storage_path);
+  if(token !== playToken) return;
+  if(!url){ stopped(); toast.error(noSoundReason()); return; }
+  setSource(id, url, at);
+  startAudio(token);
   logEvent('play', tr.id, { extractor: tr.extractor, title: tr.title?.slice(0,60) });
-  if('mediaSession' in navigator){
-    try {
-      navigator.mediaSession.metadata = new MediaMetadata({
-        title: tr.title, artist: tr.artist||tr.extractor||'', artwork: tr.thumbnail_url?[{src: tr.thumbnail_url, sizes:'512x512', type:'image/png'}]:[]
-      });
-      navigator.mediaSession.setActionHandler('play', ()=> audio.play().catch(()=>{}));
-      navigator.mediaSession.setActionHandler('pause', ()=> audio.pause());
-      navigator.mediaSession.setActionHandler('nexttrack', next);
-      navigator.mediaSession.setActionHandler('previoustrack', prev);
-      navigator.mediaSession.setActionHandler('seekto', d=>{ if(d.seekTime!=null) audio.currentTime=d.seekTime; });
-      navigator.mediaSession.setActionHandler('seekbackward', d=>{ audio.currentTime=Math.max(0,audio.currentTime-(d.seekOffset||10)); });
-      navigator.mediaSession.setActionHandler('seekforward', d=>{ audio.currentTime=Math.min(audio.duration||Infinity, audio.currentTime+(d.seekOffset||10)); });
-    } catch {}
-  }
+  const q=window._playQueue||[];
+  warmUrls([1,2,3].map(n=>q[(queuePos+n)%q.length])); // so the next song can start the moment this one ends
+}
+function setMediaInfo(tr){
+  if(!('mediaSession' in navigator)) return;
+  try {
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: tr.title, artist: tr.artist||tr.extractor||'', artwork: tr.thumbnail_url?[{src: tr.thumbnail_url, sizes:'512x512'}]:[]
+    });
+    navigator.mediaSession.setActionHandler('play', ()=>{ if(audio.paused) togglePlay(); });
+    navigator.mediaSession.setActionHandler('pause', ()=> audio.pause());
+    navigator.mediaSession.setActionHandler('nexttrack', next);
+    navigator.mediaSession.setActionHandler('previoustrack', prev);
+    navigator.mediaSession.setActionHandler('seekto', d=>{ if(d.seekTime!=null) audio.currentTime=d.seekTime; });
+    navigator.mediaSession.setActionHandler('seekbackward', d=>{ audio.currentTime=Math.max(0,audio.currentTime-(d.seekOffset||10)); });
+    navigator.mediaSession.setActionHandler('seekforward', d=>{ audio.currentTime=Math.min(audio.duration||Infinity, audio.currentTime+(d.seekOffset||10)); });
+  } catch {}
 }
 function syncPlayButtons(){
   const b=$('play-btn'); if(b) b.classList.toggle('playing', isPlaying);
@@ -1024,24 +1158,28 @@ function updatePlayerUI(tr){
     if(tr.thumbnail_url && isValidThumb(tr.thumbnail_url)) ambient.style.backgroundImage=`url("${tr.thumbnail_url}")`;
     else ambient.style.backgroundImage='none';
   }
-  renderUpNext();
+  if(upnextSheet?.classList.contains('open')) renderUpNext(); // building this list while it is hidden slowed down every tap
+  setMediaInfo(tr);
+  syncCacheBtn();
   syncPlayButtons();
 }
 function next(){
-  const q = window._playQueue || filteredTracks();
+  const q = window._playQueue?.length ? window._playQueue : (window._playQueue=filteredTracks());
   if(!q.length) return;
   queuePos = (queuePos+1) % q.length;
-  playTrack(q[queuePos].id);
+  playTrack(q[queuePos].id, {keepQueue:true});
 }
 function prev(){
-  const q = window._playQueue || filteredTracks();
+  const q = window._playQueue?.length ? window._playQueue : (window._playQueue=filteredTracks());
   if(!q.length) return;
   queuePos = (queuePos-1+q.length)%q.length;
-  playTrack(q[queuePos].id);
+  playTrack(q[queuePos].id, {keepQueue:true});
 }
 function togglePlay(){
   if(!curTrackId){ const f=filteredTracks(); if(f[0]) playTrack(f[0].id); return; }
-  if(audio.paused){ audio.play().catch(()=>toast.error('Playback failed')); } else { audio.pause(); }
+  if(switching){ playToken++; audio.pause(); stopped(); return; } // tapped again while it was loading: cancel
+  if(loadedId!==curTrackId){ playTrack(curTrackId, {keepQueue:true, at: resumeAt?.id===curTrackId ? resumeAt.at : 0}); return; }
+  if(audio.paused) startAudio(playToken); else audio.pause();
 }
 $('play-btn')?.addEventListener('click', ()=>{ vibrate(8); togglePlay(); });
 $('ps-play')?.addEventListener('click', ()=>{ vibrate(8); togglePlay(); });
@@ -1055,51 +1193,69 @@ function setRepeat(v){
 }
 $('repeat-btn')?.addEventListener('click', ()=>{ vibrate(8); setRepeat(!repeat); toast(repeat?'Repeat on':'Repeat off'); });
 $('repeat-btn-ps')?.addEventListener('click', ()=>{ vibrate(8); setRepeat(!repeat); toast(repeat?'Repeat on':'Repeat off'); });
-function patchPlayingRow(){
-  document.querySelectorAll('.track.playing').forEach(n=>{ if(n.dataset.id!==curTrackId) n.classList.remove('playing','is-playing'); });
-  const row = document.querySelector(`.track[data-id="${CSS.escape(String(curTrackId||''))}"]`);
-  if(row){
-    row.classList.add('playing');
-    row.classList.toggle('is-playing', isPlaying);
-    const btn=row.querySelector('[data-play]');
-    if(btn) btn.classList.toggle('playing', isPlaying);
-    const eq=row.querySelector('.t-eq'); if(eq) eq.style.display = isPlaying ? 'flex' : 'none';
-    const bar=row.querySelector('.t-progress'); if(bar) bar.style.display = isPlaying ? 'block' : 'none';
-  }
+function paintPlaying(row, current){
+  const on = current && isPlaying;
+  row.classList.toggle('playing', current);
+  row.classList.toggle('is-playing', on); // the equalizer and the progress line follow this class (CSS)
+  const btn=row.querySelector('[data-play]');
+  if(btn){ btn.classList.toggle('playing', on); btn.setAttribute('aria-label', on ? 'Pause' : 'Play'); }
+  if(!current){ const bar=row.querySelector('.t-progress-bar'); if(bar) bar.style.width='0%'; }
 }
-audio.addEventListener('ended', ()=>{ if(repeat) audio.play().catch(()=>{}); else next(); });
+function patchPlayingRow(){
+  document.querySelectorAll('.track.playing').forEach(n=>{ if(n.dataset.id!==curTrackId) paintPlaying(n, false); });
+  const row = curTrackId && document.querySelector(`.track[data-id="${CSS.escape(String(curTrackId))}"]`);
+  if(row) paintPlaying(row, true);
+}
+audio.addEventListener('ended', ()=>{ if(repeat) startAudio(playToken); else if((window._playQueue||[]).length>1) next(); });
 audio.addEventListener('play', ()=>{ isPlaying=true; syncPlayButtons(); patchPlayingRow(); if('mediaSession' in navigator) try{navigator.mediaSession.playbackState='playing';}catch{} });
-audio.addEventListener('pause', ()=>{ isPlaying=false; syncPlayButtons(); patchPlayingRow(); saveResume(true); if('mediaSession' in navigator) try{navigator.mediaSession.playbackState='paused';}catch{} });
+audio.addEventListener('pause', ()=>{
+  if(switching) return; // only making room for the next song
+  isPlaying=false; setBusy(false); syncPlayButtons(); patchPlayingRow(); saveResume(true); if('mediaSession' in navigator) try{navigator.mediaSession.playbackState='paused';}catch{}
+});
+audio.addEventListener('waiting', ()=> setBusy(true));
 let audioErrRetries = 0;
+audio.addEventListener('playing', ()=>{
+  switching=false; audioErrRetries=0; setBusy(false);
+  const tr=(window._playQueue||[])[queuePos], artist=$('player-artist');
+  if(artist && tr?.id===curTrackId) artist.textContent = tr.artist||tr.extractor||''; // drops the "tap to resume" hint
+});
 audio.addEventListener('error', async ()=>{
-  isPlaying=false; syncPlayButtons();
-  const tr=tracks.find(t=>t.id===curTrackId);
+  const id=loadedId;
+  const at=lastPos || (resumeAt?.id===id ? resumeAt.at : 0);
+  const tr=tracks.find(t=>t.id===id) || (window._playQueue||[]).find(t=>t.id===id);
+  if(tr?.storage_path) urlCache.delete(tr.storage_path);
+  if(!isPlaying){ loadedId=null; resumeAt={id, at}; return; } // nobody is waiting for it: get a fresh link when play is tapped
   // one signed-URL refresh only — persistent failures (deleted file, revoked access)
   // must surface, never loop
-  if(tr && currentUser && tr.storage_path && audioErrRetries < 1){
+  if(tr && id===curTrackId && currentUser && tr.storage_path && audioErrRetries < 1){
     audioErrRetries++;
-    urlCache.delete(tr.storage_path);
-    const u=await getSignedUrl(tr.storage_path,true);
-    if(u && u!==audio.src){ audio.src=u; audio.play().catch(()=>{ toast.error('Audio load error — file may be missing'); }); return; }
+    const u=await songUrl(tr.storage_path);
+    if(loadedId!==id || curTrackId!==id) return; // another song was chosen meanwhile
+    if(u && u!==audio.src){ setSource(id, u, at); startAudio(playToken); return; } // links last an hour: continue where it stopped
   }
   audioErrRetries = 0;
-  toast.error('Audio load error — file may be missing');
+  stopped();
+  toast.error(navigator.onLine===false ? noSoundReason() : 'Audio load error — file may be missing');
 });
-audio.addEventListener('play', ()=>{ audioErrRetries = 0; });
-function onTimeUpdate(){
-  if(!isFinite(audio.duration)) return;
-  saveResume(); // throttled internally — powers tap-to-resume after reload
-  const cur=fmtTime(audio.currentTime), dur=fmtTime(audio.duration);
-  const ct=$('cur-time'); if(ct) ct.textContent=cur;
-  const dt=$('dur-time'); if(dt) dt.textContent=dur;
-  const v=Math.round(audio.currentTime/audio.duration*1000);
+let scrubbing=false; // finger on the bar: the bar follows the finger, playback jumps once on release
+let lastPos=0;
+function paintProgress(t, d){
+  const pct = d ? Math.min(100, t/d*100) : 0;
+  const ct=$('cur-time'); if(ct) ct.textContent=fmtTime(t);
+  const dt=$('dur-time'); if(dt) dt.textContent=fmtTime(d);
   const seek=$('seek'), psSeek=$('ps-seek');
-  if(seek){ seek.value=v; seek.style.setProperty('--fill', (v/10)+'%'); }
-  if(psSeek) psSeek.value=v;
-  const fill=$('ps-fill'); if(fill) fill.style.width=(audio.currentTime/audio.duration*100)+'%';
+  if(seek){ seek.value=pct*10; seek.style.setProperty('--fill', pct+'%'); }
+  if(psSeek) psSeek.value=pct*10;
+  const fill=$('ps-fill'); if(fill) fill.style.width=pct+'%';
   // row progress line
   const bar=document.querySelector(`.t-progress-bar[data-bar="${CSS.escape(curTrackId||'')}"]`);
-  if(bar) bar.style.width = (audio.currentTime/audio.duration*100) + '%';
+  if(bar) bar.style.width = pct+'%';
+}
+function onTimeUpdate(){
+  if(!isFinite(audio.duration) || loadedId!==curTrackId) return;
+  lastPos=audio.currentTime;
+  saveResume(); // throttled internally — powers tap-to-resume after reload
+  if(!scrubbing) paintProgress(audio.currentTime, audio.duration);
   if('mediaSession' in navigator && 'setPositionState' in navigator.mediaSession){
     try{ navigator.mediaSession.setPositionState({duration: audio.duration||0, playbackRate: audio.playbackRate||1, position: audio.currentTime||0}); }catch{}
   }
@@ -1109,8 +1265,11 @@ audio.addEventListener('loadedmetadata', onTimeUpdate);
 function seekTo(frac){
   if(isFinite(audio.duration)) audio.currentTime = frac*audio.duration;
 }
-$('seek')?.addEventListener('input', ()=> seekTo($('seek').value/1000));
-$('ps-seek')?.addEventListener('input', ()=>{ const v=$('ps-seek').value; seekTo(v/1000); const f=$('ps-fill'); if(f) f.style.width=(v/10)+'%'; });
+[$('seek'), $('ps-seek')].forEach(r=>{
+  r?.addEventListener('input', ()=>{ scrubbing=true; if(isFinite(audio.duration)) paintProgress(r.value/1000*audio.duration, audio.duration); });
+  r?.addEventListener('change', ()=>{ scrubbing=false; seekTo(r.value/1000); });
+  ['touchcancel','blur'].forEach(ev=> r?.addEventListener(ev, ()=>{ scrubbing=false; }));
+});
 $('vol')?.addEventListener('input', ()=> audio.volume=$('vol').value);
 audio.volume=0.9;
 $('shuffle-btn')?.addEventListener('click', ()=>{
@@ -1132,6 +1291,7 @@ $('cache-btn')?.addEventListener('click', async()=>{
     const r=await fetch(url);
     if(!r.ok) throw new Error('HTTP '+r.status);
     await r.arrayBuffer(); // drain fully so the whole file is cached
+    await refreshDownloads();
     toast('Saved — plays offline');
   }catch(e){ toast.error('Cache failed: '+e.message); }
 });
@@ -1176,6 +1336,8 @@ const upnextSheet=$('upnext-sheet'), upnextOverlay=$('upnext-overlay');
 function openUpNext(){
   if(!upnextSheet) return;
   renderUpNext();
+  const list=$('upnext-list'), now=list?.querySelector('.is-now');
+  if(now) list.scrollTop=now.offsetTop-list.offsetTop; // start at the current song
   upnextSheet.classList.add('open'); upnextSheet.setAttribute('aria-hidden','false');
   if(upnextOverlay) upnextOverlay.style.display='block';
   document.body.style.overflow='hidden';
@@ -1192,7 +1354,7 @@ function renderUpNext(){
   if(!q.length){ el.innerHTML=`<div class="empty" style="padding:20px"><div class="empty-art"><svg><use href="#i-music"/></svg></div><div><strong>Queue is empty</strong></div><small>Play a track to build the queue.</small></div>`; return; }
   el.innerHTML = q.map((t,i)=>{
     const now = t.id===curTrackId;
-    const art = (t.thumbnail_url && isValidThumb(t.thumbnail_url)) ? `<img src="${esc(t.thumbnail_url)}" loading="lazy" alt="">` : `<div class="up-ph"><svg><use href="#i-music"/></svg></div>`;
+    const art = (t.thumbnail_url && isValidThumb(t.thumbnail_url)) ? `<img src="${esc(rowThumb(t.thumbnail_url))}" loading="lazy" alt="">` : `<div class="up-ph"><svg><use href="#i-music"/></svg></div>`;
     return `<div class="upnext-item ${now?'is-now':''}" data-upnext="${esc(t.id)}">
       ${art}
       <div style="min-width:0">
@@ -1206,8 +1368,7 @@ function renderUpNext(){
     node.addEventListener('click', e=>{
       if(e.target.closest('[data-remove]')) return;
       vibrate(6);
-      playTrack(node.getAttribute('data-upnext'));
-      renderUpNext();
+      playTrack(node.getAttribute('data-upnext'), {keepQueue:true});
     });
   });
   el.querySelectorAll('[data-remove]').forEach(btn=>{
@@ -1222,7 +1383,8 @@ function renderUpNext(){
         q.splice(idx,1);
         window._playQueue=q;
       }
-      renderUpNext();
+      btn.closest('.upnext-item')?.remove();
+      [...el.children].forEach((n,i)=>{ const x=n.querySelector('.upnext-idx'); if(x) x.textContent=i+1; });
       toast('Removed from queue');
     });
   });
@@ -1239,8 +1401,6 @@ $('upnext-clear')?.addEventListener('click', ()=>{
   toast('Queue cleared');
 });
 document.addEventListener('keydown', e=>{ if(e.key==='Escape') closeUpNext(); });
-// re-render Up Next when open, as playback advances
-audio.addEventListener('play', ()=>{ if(upnextSheet?.classList.contains('open')) renderUpNext(); });
 
 // swipe: down to close + left/right for next/prev
 // (hardened: touchcancel / multi-touch / off-screen slides snap back instead of
@@ -1262,7 +1422,8 @@ audio.addEventListener('play', ()=>{ if(upnextSheet?.classList.contains('open'))
     }
     dx=0; dy=0;
   }
-  playerSheet.addEventListener('touchstart', e=>{ if(e.touches.length>1){ drag=false; return; } sx=e.touches[0].clientX; sy=e.touches[0].clientY; dx=0; dy=0; drag=true; playerSheet.style.transition='none'; }, {passive:true});
+  playerSheet.addEventListener('touchstart', e=>{ if(e.touches.length>1 || e.target.closest('.ps-progress')){ drag=false; return; } // a drag on the seek bar must not skip the song
+    sx=e.touches[0].clientX; sy=e.touches[0].clientY; dx=0; dy=0; drag=true; playerSheet.style.transition='none'; }, {passive:true});
   playerSheet.addEventListener('touchmove', e=>{
     if(!drag) return;
     dx=e.touches[0].clientX - sx;
@@ -1302,7 +1463,7 @@ async function serverSearch(q){
     if(data?.length){
       const known = new Set(tracks.map(t=>t.id));
       const fresh = data.filter(t=>!known.has(t.id));
-      if(fresh.length){ tracks=[...tracks, ...fresh]; renderTracks(); }
+      if(fresh.length){ tracks=[...tracks, ...fresh].sort(byNewest); renderTracks(); }
     }
   }catch(e){ console.warn('server search', e.message); }
 }
@@ -1334,11 +1495,10 @@ $('refresh-btn')?.addEventListener('click', async()=>{
   btn?.classList.add('spinning');
   btn?.setAttribute('disabled','true');
   try{
-    // keep old list on screen (no skeleton), invalidate popular first so only ONE render happens
-    popularCache = null;
-    await Promise.all([loadTracks(true, {silent:true}), loadQueue(), loadPlaylists()]);
-    await loadPopular();
-    toast('Refreshed');
+    const [ok] = await Promise.all([loadTracks(true), loadQueue(), loadPlaylists()]);
+    if(ok) await loadPopular();
+    if(ok && !synced) syncLibrary();
+    if(ok) toast('Refreshed'); else toast.error('Could not refresh — check your connection');
   } finally {
     _refreshing = false;
     btn?.classList.remove('spinning');
@@ -1350,7 +1510,7 @@ $('refresh-btn')?.addEventListener('click', async()=>{
 let _rtTracksT = null, _rtQueueT = null, _rtPlT = null;
 try{
   sb.channel('music-changes')
-    .on('postgres_changes', {event:'*', schema:'public', table:'tracks'}, ()=>{ clearTimeout(_rtTracksT); _rtTracksT=setTimeout(()=> loadTracks(true, {silent:true}), 500); })
+    .on('postgres_changes', {event:'*', schema:'public', table:'tracks'}, ()=>{ clearTimeout(_rtTracksT); _rtTracksT=setTimeout(()=> loadTracks(true), 500); })
     .on('postgres_changes', {event:'*', schema:'public', table:'ingest_queue'}, ()=>{ clearTimeout(_rtQueueT); _rtQueueT=setTimeout(()=> loadQueue(), 500); })
     .on('postgres_changes', {event:'*', schema:'public', table:'playlists'}, ()=>{ clearTimeout(_rtPlT); _rtPlT=setTimeout(()=> loadPlaylists(), 500); })
     .subscribe();
@@ -1380,13 +1540,31 @@ $('theme-btn')?.addEventListener('click', ()=>{ vibrate(8); setTheme(currentThem
 syncThemeIcon(); syncThemeMeta();
 
 // --- Init ---
-// NOTE: initAuth() already loads tracks/queue/playlists after session check.
-// Unconditional loads here caused double-fetch + double-render on every page load (lag).
+// Start from what this device already knows (saved session + library), then let the network confirm it.
+downloadsReady = refreshDownloads();
+applySession('CACHED', null);
 // realtime push is primary (see channel above); refresh queue only when tab becomes visible
-document.addEventListener('visibilitychange', ()=>{ if(!document.hidden && currentUser) loadQueue(); });
+let hiddenAt=0;
+document.addEventListener('visibilitychange', ()=>{
+  if(document.hidden){ hiddenAt=Date.now(); return; }
+  if(!currentUser) return;
+  if(!synced){ syncLibrary(); return; }
+  loadQueue();
+  if(Date.now()-hiddenAt > 60000) loadTracks(true); // songs added while away; rows are patched in place
+});
+window.addEventListener('online', ()=>{ if(!synced) syncLibrary(); });
 // persist scroll for reload-restore (throttled); flush resume + UI when hidden
 window.addEventListener('scroll', persistUI, {passive:true});
 document.addEventListener('visibilitychange', ()=>{ if(document.visibilityState==='hidden'){ saveResume(true); _uiT=0; persistUI(); } });
 
 // SW — explicit scope + error log for Render vs GH Pages
-if('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js', {scope:'./'}).catch(e=>console.warn('SW fail',e));
+if('serviceWorker' in navigator){
+  const hadSW = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.register('./sw.js', {scope:'./'}).catch(e=>console.warn('SW fail',e));
+  // A new version finished installing: switch to it now unless that would interrupt something (then it applies on the next start).
+  let reloaded=false;
+  navigator.serviceWorker.addEventListener('controllerchange', ()=>{
+    if(!hadSW || reloaded || switching || !audio.paused || document.activeElement?.matches('input')) return;
+    reloaded=true; location.reload();
+  });
+}

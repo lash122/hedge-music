@@ -18,26 +18,29 @@ alter table public.rejected_users enable row level security;
 
 -- ------------------------------------------------------------
 -- 1. USER ROSTER + STATS (single round trip for the Users + Pending cards)
--- (dropped first: "rejected" was added, and Postgres can't replace a function with new columns)
+-- (dropped first: columns were added, and Postgres can't replace a function with new columns)
 -- ------------------------------------------------------------
 drop function if exists public.get_all_users();
 create or replace function public.get_all_users()
 returns table (
   id uuid, email text, created_at timestamptz,
-  approved boolean, is_admin boolean, rejected boolean,
-  tracks bigint, q_pending bigint, q_errors bigint,
-  playlists bigint, plays bigint, bytes bigint
+  approved boolean, is_admin boolean, rejected boolean, confirmed boolean,
+  tracks bigint, q_pending bigint, q_errors bigint, queued bigint,
+  playlists bigint, plays bigint, events bigint, bytes bigint
 )
 language sql stable security definer set search_path = public as $$
   select u.id, u.email, u.created_at,
          (a.user_id is not null) as approved,
          (ad.user_id is not null) as is_admin,
          (r.user_id is not null) as rejected,
+         (u.email_confirmed_at is not null) as confirmed,
          coalesce(t.tracks, 0) as tracks,
          coalesce(q.q_pending, 0) as q_pending,
          coalesce(q.q_errors, 0) as q_errors,
+         coalesce(q.queued, 0) as queued,
          coalesce(p.playlists, 0) as playlists,
          coalesce(e.plays, 0) as plays,
+         coalesce(e.events, 0) as events,
          coalesce(t.bytes, 0) as bytes
   from auth.users u
   left join public.approved_users a on a.user_id = u.id
@@ -47,14 +50,15 @@ language sql stable security definer set search_path = public as $$
              from public.tracks group by owner_id) t on t.owner_id = u.id
   left join (select owner_id,
                     count(*) filter (where status in ('pending','processing')) as q_pending,
-                    count(*) filter (where status = 'error') as q_errors
+                    count(*) filter (where status = 'error') as q_errors,
+                    count(*) as queued
              from public.ingest_queue group by owner_id) q on q.owner_id = u.id
   left join (select owner_id, count(*) as playlists
              from public.playlists group by owner_id) p on p.owner_id = u.id
-  left join (select user_id, count(*) filter (where event = 'play') as plays
+  left join (select user_id, count(*) filter (where event = 'play') as plays, count(*) as events
              from public.track_events group by user_id) e on e.user_id = u.id
   where public.is_admin()
-  order by u.created_at desc;
+  order by u.created_at desc, u.id;
 $$;
 revoke all on function public.get_all_users() from public;
 grant execute on function public.get_all_users() to authenticated;
@@ -237,13 +241,14 @@ create or replace view public.v_admin_stats as
 -- ------------------------------------------------------------
 -- 9. EVENTS PER USER (signature change → drop first, then recreate)
 -- p_user null = global feed (old callers unaffected)
+-- email: the account's own first. The one in meta is whatever the sender wrote there.
 -- ------------------------------------------------------------
 drop function if exists public.get_admin_events(int);
 create or replace function public.get_admin_events(p_limit int default 30, p_user uuid default null)
 returns table (id uuid, track_id uuid, user_id uuid, email text, event text,
                meta jsonb, created_at timestamptz, title text, artist text)
 language sql stable security definer set search_path = public as $$
-  select e.id, e.track_id, e.user_id, coalesce(e.meta->>'email', u.email),
+  select e.id, e.track_id, e.user_id, coalesce(u.email, e.meta->>'email'),
          e.event, e.meta, e.created_at, t.title, t.artist
   from public.track_events e
   left join auth.users u on u.id = e.user_id
@@ -272,6 +277,76 @@ create view public.v_track_leaderboard as
   where public.is_admin()
   group by t.id;
 revoke all on public.v_track_leaderboard from anon;
+
+-- ------------------------------------------------------------
+-- 10. DELETE ACCOUNTS (fake sign-ups) WITH EVERYTHING THEY DID
+-- For good: songs, links, playlists, activity, trash entries and the login itself.
+-- Never an admin, and nobody with access unless p_approved is true.
+-- Returns who is gone and which MP3s nobody needs any more: Supabase lets only its
+-- Storage API delete files, so the admin page does that part.
+-- ------------------------------------------------------------
+create or replace function public.delete_users(p_users uuid[], p_approved boolean default false)
+returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare gone uuid[]; files text[];
+begin
+  if not public.is_admin() then raise exception 'not admin'; end if;
+  select array_agg(u.id) into gone from auth.users u
+  where u.id = any(p_users)
+    and not exists (select 1 from public.admin_users a where a.user_id = u.id)
+    and (p_approved or not exists (select 1 from public.approved_users a where a.user_id = u.id));
+
+  with songs as (delete from public.tracks where owner_id = any(gone) returning storage_path),
+       trash as (delete from public.deleted_tracks where owner_id = any(gone) returning storage_path, file_deleted)
+  select array_agg(path) into files
+  from (select storage_path as path from songs
+        union select storage_path from trash where not file_deleted) f;
+  delete from public.track_events where user_id = any(gone);
+  delete from public.ingest_queue where owner_id = any(gone);
+  delete from public.playlists where owner_id = any(gone);
+  delete from auth.users where id = any(gone);
+
+  -- keep an MP3 that a song in the library, or somebody else's song in the trash, still needs
+  select array_agg(f) into files from unnest(files) f
+  where not exists (select 1 from public.tracks t where t.storage_path = f)
+    and not exists (select 1 from public.deleted_tracks d where d.storage_path = f and not d.file_deleted);
+  return jsonb_build_object('deleted', coalesce(to_jsonb(gone), '[]'), 'files', coalesce(to_jsonb(files), '[]'));
+end $$;
+revoke all on function public.delete_users(uuid[], boolean) from public, anon;
+grant execute on function public.delete_users(uuid[], boolean) to authenticated;
+
+-- ------------------------------------------------------------
+-- 11. ONLY PEOPLE WITH ACCESS CAN ADD ANYTHING
+-- Signing up is open to everyone, so a new account must not be able to queue links for
+-- the laptop, add songs, make playlists or fill the activity log before it is approved.
+-- ------------------------------------------------------------
+-- The first versions had no login and let everyone add and delete. Make sure none of those rules is left.
+drop policy if exists "anon insert tracks" on public.tracks;
+drop policy if exists "anon insert queue" on public.ingest_queue;
+drop policy if exists "anon delete own pending" on public.ingest_queue;
+drop policy if exists "anon manage playlists" on public.playlists;
+drop policy if exists "anon manage playlist_tracks" on public.playlist_tracks;
+drop policy if exists "anyone can log events" on public.track_events;
+drop policy if exists "authenticated manages tracks" on storage.objects; -- the MP3 files
+
+drop policy if exists "owner insert tracks" on public.tracks;
+create policy "owner insert tracks" on public.tracks
+  for insert to authenticated with check (public.is_approved() and auth.uid() = owner_id);
+
+drop policy if exists "owner insert queue" on public.ingest_queue;
+create policy "owner insert queue" on public.ingest_queue
+  for insert to authenticated
+  with check (public.is_approved() and auth.uid() = owner_id and length(original_url) < 2048 and original_url ~ '^https?://');
+
+drop policy if exists "owner manage playlists" on public.playlists;
+create policy "owner manage playlists" on public.playlists
+  for all to authenticated
+  using (auth.uid() = owner_id)
+  with check (public.is_approved() and auth.uid() = owner_id and length(name) > 0 and length(name) < 100);
+
+drop policy if exists "auth can log events" on public.track_events;
+create policy "auth can log events" on public.track_events
+  for insert to authenticated with check (public.is_approved() and auth.uid() = user_id);
 
 -- let the API see the new functions right away
 notify pgrst, 'reload schema';

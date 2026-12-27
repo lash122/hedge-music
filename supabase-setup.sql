@@ -209,7 +209,7 @@ create policy "approved read all tracks" on public.tracks
 create policy "admin read all tracks" on public.tracks
   for select to authenticated using (public.is_admin());
 create policy "owner insert tracks" on public.tracks
-  for insert to authenticated with check (auth.uid() = owner_id);
+  for insert to authenticated with check (public.is_approved() and auth.uid() = owner_id);
 create policy "owner delete tracks" on public.tracks
   for delete to authenticated using (auth.uid() = owner_id);
 create policy "admin delete tracks" on public.tracks
@@ -218,7 +218,7 @@ create policy "admin delete tracks" on public.tracks
 -- ingest_queue: owner-only (+admin manage). service_role bypasses for the worker.
 create policy "owner insert queue" on public.ingest_queue
   for insert to authenticated
-  with check (auth.uid() = owner_id and length(original_url) < 2048 and original_url ~ '^https?://');
+  with check (public.is_approved() and auth.uid() = owner_id and length(original_url) < 2048 and original_url ~ '^https?://');
 create policy "owner read queue" on public.ingest_queue
   for select to authenticated using (auth.uid() = owner_id);
 create policy "admin read all queue" on public.ingest_queue
@@ -232,7 +232,7 @@ create policy "admin delete queue" on public.ingest_queue
 create policy "owner manage playlists" on public.playlists
   for all to authenticated
   using (auth.uid() = owner_id)
-  with check (auth.uid() = owner_id and length(name) > 0 and length(name) < 100);
+  with check (public.is_approved() and auth.uid() = owner_id and length(name) > 0 and length(name) < 100);
 create policy "admin read all playlists" on public.playlists
   for select to authenticated using (public.is_admin());
 
@@ -248,7 +248,7 @@ create policy "admin read all playlist_tracks" on public.playlist_tracks
 
 -- track_events: auth inserts own rows, admin reads
 create policy "auth can log events" on public.track_events
-  for insert to authenticated with check (auth.uid() = user_id);
+  for insert to authenticated with check (public.is_approved() and auth.uid() = user_id);
 create policy "admin read events" on public.track_events
   for select to authenticated using (public.is_admin());
 

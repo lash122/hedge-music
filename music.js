@@ -222,6 +222,8 @@ async function isApproved(){
   try{ const { data, error } = await sb.rpc('is_approved'); if(!error) return !!data; }catch{}
   return null;
 }
+// Nobody can add anything before an admin lets them in: say so instead of the database's own words.
+const notYet=async()=>(await isApproved())===false ? 'Your account is pending review — you can add things once it is approved.' : '';
 function showGate(title, text, withLogin=false){
   const el=$('tracks-list'); if(!el) return;
   ensureTrackDelegation();
@@ -575,7 +577,7 @@ async function queueNow(){
     if(e.message.includes('does not exist') || e.message.includes('relation')){
       $('queue-status').textContent += ' — Run supabase-setup.sql first.';
     }
-    if(e.message.includes('row-level security') || e.message.includes('policy')) $('queue-status').textContent += ' — Log in first';
+    if(e.message.includes('row-level security') || e.message.includes('policy')) $('queue-status').textContent = await notYet() || e.message+' — Log in first';
   } finally { $('queue-btn').disabled=false; }
 }
 
@@ -1053,7 +1055,7 @@ $('create-playlist-btn')?.addEventListener('click', async()=>{
   if(!name) return toast('Enter name');
   const payload={name}; if(currentUser) payload.owner_id=currentUser.id;
   const { error } = await sb.from('playlists').insert(payload);
-  if(error) toast(error.message); else { $('new-playlist-name').value=''; await loadPlaylists(); toast('Playlist created');}
+  if(error) toast(error.message.includes('row-level security') && await notYet() || error.message); else { $('new-playlist-name').value=''; await loadPlaylists(); toast('Playlist created');}
 });
 $('new-playlist-name')?.addEventListener('keydown', e=>{ if(e.key==='Enter') $('create-playlist-btn').click(); });
 async function addToPlaylist(pid, tid){
